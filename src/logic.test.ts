@@ -13,6 +13,11 @@ test("a page list keeps its order and its parts", () => {
   for (const bad of ["", "0", "3-1", "11", "1,,2", "a", "5@45"]) expect(parsePages(bad, 10)).toBeNull();
 });
 
+test("a page list has a maximum of 100000 pages, as in Rust", () => {
+  expect(parsePages("1-99999,1")).toHaveLength(100_000);
+  expect(parsePages("1-99999,1-2")).toBeNull();
+});
+
 test("a rotated page is a part of its own", () => {
   expect(formatPages([{ page: 1 }, { page: 2 }, { page: 3, rotation: 90 }, { page: 4 }])).toBe("1-2,3@90,4");
 });

@@ -41,7 +41,10 @@ export function start(job: {
           id = crypto.getRandomValues(new Uint32Array(4)).join("-");
           return backend.run(
             { id, tool: job.tool.id, inputs: group, options: job.options, password, outputDir },
-            (p) => job.progress((i + p.done / (p.total || 1)) / groups.length, group));
+            (p) => job.progress((i + p.done / (p.total || 1)) / groups.length, group),
+          ).catch((error: unknown) => {
+            throw stopped ? "cancelled" : error; // Do not ask for a password after a cancel.
+          });
         })));
       } catch (error) {
         failures.push({ files: group, code: toCode(error) });

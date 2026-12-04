@@ -80,6 +80,7 @@
   "choice.dpi.300": "High (300 dpi)",
   "grid.label": "Pages. Use the arrow keys to go through them.",
   "grid.loading": "Opening the file…",
+  "grid.all": "All pages",
   "grid.count": "{on} of {count} pages",
   "grid.page": "Page {page}",
   "grid.back": "Move page {page} back",

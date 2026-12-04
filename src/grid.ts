@@ -6,13 +6,15 @@ type Grid = {
   count: number;
   /** true: the user also moves and rotates the pages. The list is then the complete new document. */
   arrange: boolean;
+  /** An empty list means all the pages. */
+  all: boolean;
   /** The current page list, such as "1-3,5". */
   value: string;
   preview: (page: number) => Promise<ArrayBuffer>;
   change: (value: string) => void;
 };
 
-export function pageGrid({ count, arrange, value, preview, change }: Grid) {
+export function pageGrid({ count, arrange, all, value, preview, change }: Grid) {
   const status = h("p", { role: "status", className: "hint" });
   const list = h("div", { className: "grid", role: "group", "aria-label": t("grid.label") });
   const cards = new Map<Element, Page & { on: boolean; draw: () => void }>();
@@ -37,7 +39,7 @@ export function pageGrid({ count, arrange, value, preview, change }: Grid) {
     const on = inOrder().filter((card) => card.on);
     if (arrange) value = formatPages(on);
     change(value);
-    status.textContent = message || t("grid.count", { on: on.length, count });
+    status.textContent = message || (all && !value ? t("grid.all") : t("grid.count", { on: on.length, count }));
   }
 
   function move(card: HTMLElement, step: number, button: HTMLElement) {
@@ -66,11 +68,8 @@ export function pageGrid({ count, arrange, value, preview, change }: Grid) {
       },
     };
     thumb.onclick = () => {
-      if (arrange) state.on = !state.on;
-      else {
-        value = formatPages(togglePage(parsePages(value, count) ?? [], page));
-        read();
-      }
+      if (!arrange) return read(formatPages(togglePage(parsePages(value, count) ?? [], page)));
+      state.on = !state.on;
       state.draw();
       update();
     };
@@ -92,13 +91,14 @@ export function pageGrid({ count, arrange, value, preview, change }: Grid) {
   }
 
   /** Shows a new page list (pick mode). */
-  function read(next = value) {
+  function read(next: string) {
     value = next;
     const on = new Set(parsePages(value, count)?.map((p) => p.page));
     for (const card of cards.values()) {
       card.on = on.has(card.page);
       card.draw();
     }
+    update();
   }
 
   // Only the current card is in the Tab order. The arrow keys go to the other cards.
@@ -145,9 +145,10 @@ export function pageGrid({ count, arrange, value, preview, change }: Grid) {
     list.addEventListener("click", (event) => drag?.active && event.stopPropagation(), true);
   }
 
-  if (arrange) for (const card of cards.values()) card.draw();
-  else read();
+  if (arrange) {
+    for (const card of cards.values()) card.draw();
+    update();
+  } else read(value);
   current(list.firstElementChild!);
-  update();
   return { el: h("div", { className: "pages" }, status, list), read };
 }

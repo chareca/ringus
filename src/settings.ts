@@ -101,8 +101,8 @@ export function openSettings(redraw: () => void) {
     ring.light();
   }
 
-  draw();
   document.body.append(dialog);
+  draw(); // The fire only draws in the document.
   dialog.showModal();
   focus("[aria-current=true]");
 }

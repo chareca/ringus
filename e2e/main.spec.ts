@@ -255,7 +255,7 @@ for (const path of ["/", "/mini.html"]) {
     await expect(result).toBeVisible();
     await page.waitForTimeout(1000);
     await expect(result).toBeVisible();
-    await page.getByRole("button", { name: path === "/" ? "Empezar de nuevo" : "Otros archivos" }).click();
+    await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
     await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
   });
 }
@@ -359,3 +359,144 @@ test("markitdown is not included: the files stay for another tool", async ({ pag
   await expect(page.locator(".drop")).toContainText("sinprograma");
   await axe();
 });
+
+test("a new order of the files stays when a late inspection ends", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "a.pdf", "b.pdf");
+  await page.locator(".drop .cta").click();
+  await drag(page, "drop", "tarde.pdf");
+  await page.getByRole("button", { name: "Subir b.pdf" }).click();
+  await expect(page.locator(".files .name")).toHaveText(["b.pdf", "a.pdf", "tarde.pdf"]);
+});
+
+test("a file that the user removes during an inspection does not come back", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "a.pdf", "b.pdf");
+  await page.locator(".drop .cta").click();
+  await drag(page, "drop", "tarde.pdf");
+  await page.getByRole("button", { name: "Quitar a.pdf" }).click();
+  await expect(page.locator(".files .name")).toHaveText(["b.pdf", "tarde.pdf"]);
+});
+
+test("a cancelled task does not ask for a password", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "tarde-protegido.pdf");
+  await expect(page.locator(".pick.first")).toBeVisible();
+  await page.locator(".drop .cta").click();
+  await page.locator("form .cta").click();
+  await page.getByRole("button", { name: "Cancelar" }).click();
+  await expect(page.locator(".result h1")).toBeVisible();
+  await expect(page.locator("dialog")).toHaveCount(0);
+});
+
+test("an inspection from a result does not replace the result of a retry", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "lectura.pdf");
+  await page.locator(".drop .cta").click();
+  await page.locator("form .cta").click();
+  await drag(page, "drop", "tarde.pdf");
+  await page.getByRole("button", { name: "Guardar en otra carpeta" }).click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await page.waitForTimeout(1000);
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
+  await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
+});
+
+for (const path of ["/", "/mini.html"]) {
+  test(`${path}: a drop on a result also opens the files that wait`, async ({ page }) => {
+    await page.goto(path);
+    await choose(page, "lento.pdf");
+    await page.locator(path === "/" ? ".drop .cta" : ".tools .cta").click();
+    if (path === "/") await page.locator("form .cta").click();
+    await expect(page.getByRole("progressbar")).toBeVisible();
+    await drag(page, "drop", "b.pdf");
+    await page.getByRole("button", { name: "Cancelar" }).click();
+    await expect(page.getByRole("button", { name: "Abrir los archivos que llegaron" })).toBeVisible();
+    await drag(page, "drop", "c.pdf");
+    await expect(page.locator(".drop").getByText("2 PDF")).toBeVisible();
+  });
+}
+
+test("an error after a handoff does not lose its files", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("handoff", JSON.stringify([{ tool: "extract", paths: ["/demo/a.pdf"] }]));
+    const read = Storage.prototype.getItem;
+    let taken = false;
+    Storage.prototype.getItem = function (key) {
+      if (key === "handoff" && taken) throw "internal";
+      taken ||= key === "handoff";
+      return read.call(this, key);
+    };
+  });
+  await page.goto("/");
+  await expect(page.locator(".files .name")).toHaveText(["a.pdf"]);
+});
+
+test("a handoff before the list of tools keeps its tool", async ({ page, context }) => {
+  const mini = await context.newPage();
+  await mini.goto("/mini.html");
+  await page.goto("/?tarde");
+  await page.waitForTimeout(200);
+  await mini.evaluate(() => localStorage.setItem("handoff", JSON.stringify([{ tool: "extract", paths: ["/demo/a.pdf"] }])));
+  await expect(page.getByRole("heading", { name: "Extraer páginas" })).toBeVisible();
+});
+
+test("the mini window keeps the files that arrive during a handoff", async ({ page }) => {
+  await page.goto("/mini.html");
+  await choose(page, "tarde.pdf");
+  await page.getByRole("button", { name: "Extraer páginas" }).click();
+  await drag(page, "drop", "b.pdf");
+  await page.waitForTimeout(1000);
+  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
+});
+
+test("the mini window sends only the failed files to the main window", async ({ page }) => {
+  await page.goto("/mini.html");
+  await choose(page, "bien.pdf", "roto.pdf");
+  await page.getByRole("button", { name: "Comprimir PDF" }).click();
+  await page.getByRole("button", { name: "Abrir Ringus" }).click();
+  await expect(page.getByRole("heading", { name: "Soltá tus archivos" })).toBeVisible();
+  await page.goto("/");
+  await expect(page.locator(".files .name")).toHaveText(["roto.pdf"]);
+});
+
+test("the text above the pages agrees with the page list", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "a.pdf");
+  await page.getByRole("button", { name: "Rotar PDF" }).click();
+  const status = page.locator(".pages [role=status]");
+  const list = page.getByLabel("Páginas", { exact: true });
+  await expect(status).toHaveText("Todas las páginas");
+  await list.fill("1-2");
+  await list.blur();
+  await expect(status).toHaveText("2 de 12 páginas");
+
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.getByRole("button", { name: "Extraer páginas" }).click();
+  await page.getByRole("button", { name: "Página 3", exact: true }).click();
+  await expect(status).toHaveText("1 de 12 páginas");
+  await list.fill("");
+  await list.blur();
+  await expect(status).toHaveText("0 de 12 páginas");
+  await expect(page.getByText("Elegí al menos una página")).toBeVisible();
+});
+
+test("the preview in the settings shows the fire when the animation is off", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Ajustes" }).click();
+  const colors = await page.locator(".preview canvas").evaluate((canvas: HTMLCanvasElement) => canvas.getContext("2d")!.getImageData(0, 0, 56, 56).data.some(Boolean));
+  expect(colors).toBe(true);
+});
+
+for (const path of ["/", "/mini.html"]) {
+  test(`${path}: files that the inspection rejects do not stop the next files`, async ({ page }) => {
+    await page.goto(path);
+    await expect(page.getByText("Soltá tus archivos")).toBeVisible();
+    await drag(page, "drop", ...Array.from({ length: 1001 }, (_, i) => `${i}.pdf`));
+    await expect(page.locator("#notice")).not.toHaveText(/^(Mirando…)?$/);
+    await drag(page, "drop", "b.pdf");
+    await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
+  });
+}

@@ -1,6 +1,6 @@
 import "./style.css";
 import { backend } from "./backend";
-import type { ErrorCode, Family, Handoff, Inspection, Option, Tool } from "./contract";
+import type { ErrorCode, Family, Inspection, Option, Tool } from "./contract";
 import { field, h, icon } from "./dom";
 import { pageGrid } from "./grid";
 import { t } from "./i18n";
@@ -34,6 +34,7 @@ function show(next: typeof screen, title: string, ...content: Node[]) {
   // The same screen again: keep the focus on the same button, for example "Move a.pdf up".
   const label = next === screen && document.activeElement?.getAttribute("aria-label");
   screen = next;
+  if (next === "result") asked = undefined; // A late inspection does not replace a result.
   notice.textContent = "";
   document.title = next === "home" ? "Ringus" : `${title} | Ringus`;
   app.className = next;
@@ -52,43 +53,37 @@ function showTool(next: Tool | undefined) {
 
 // Files
 
-/** The inspection that is open now, with the files that it will show. */
-let asked: { paths: string[] } | undefined;
-/** Files that the user dropped during a task or a password dialog. They open after it. */
-const dropped: string[] = [];
+/** The selection that Rust inspects now. A result for an older selection is late. */
+let asked: string[] | undefined;
+/** Files that arrived and did not open. They stay here until an inspection with them opens. */
+const waiting = new Set<string>();
 /** The mini window sent files during a task. Rust keeps them. */
 let handed = false;
 
 const busy = () => screen === "running" || document.querySelector("dialog.password") !== null;
-
-function wait(paths: string[] = []) {
-  if (paths.length) dropped.push(...paths);
-  else handed = true;
+function sayWait() {
   notice.textContent = t("handoff.wait");
 }
 
 async function setFiles(paths: string[], next: Tool | undefined) {
-  const unique = [...new Set(paths)];
-  const request = (asked = { paths: unique });
+  const request = (asked = [...new Set(paths)]);
   const before = tool;
-  const from = screen;
-  if (unique.length) notice.textContent = t("mini.looking");
-  const result = unique.length
-    ? await backend.inspect(unique).catch((error: unknown) => {
+  if (request.length) notice.textContent = t("mini.looking");
+  const result = request.length
+    ? await backend.inspect(request).catch((error: unknown) => {
         if (asked === request) asked = undefined;
+        for (const path of request) waiting.delete(path); // If not, the next inspection fails too.
         throw error;
       })
     : { files: [], tools: [] };
-  if (asked !== request) return; // The user changed the files during the inspection.
+  if (asked !== request) return;
   asked = undefined;
-  if (busy() || (screen === "result" && from !== "result")) {
-    // A task started during the inspection, and it can be complete now.
-    const fresh = unique.filter((path) => !files.includes(path));
-    if (fresh.length) wait(fresh);
-    return;
-  }
-  if (unique.join("\n") !== files.join("\n")) delete values.pages;
-  files = unique;
+  if (busy()) return sayWait();
+  for (const path of request) waiting.delete(path);
+  // The user can change the order during the inspection.
+  const ordered = [...files.filter((path) => request.includes(path)), ...request.filter((path) => !files.includes(path))];
+  if (ordered.join("\n") !== files.join("\n")) delete values.pages;
+  files = ordered;
   found = result;
   document.querySelector<HTMLDialogElement>("dialog.settings")?.close();
   showTool(tool === before ? next : tool); // The user can open a tool during the inspection.
@@ -96,9 +91,10 @@ async function setFiles(paths: string[], next: Tool | undefined) {
 
 async function addFiles(paths: string[]) {
   if (!paths.length) return;
-  if (busy()) return wait(paths);
-  if (screen === "result" && !asked) await setFiles(paths, undefined);
-  else await setFiles([...(asked?.paths ?? files), ...paths], screen === "result" ? undefined : tool);
+  for (const path of paths) waiting.add(path);
+  if (busy()) return sayWait();
+  const old = screen === "result" ? [] : files;
+  await setFiles([...(asked ?? old), ...waiting], screen === "result" ? undefined : tool);
 }
 
 const pick = async () => addFiles(await backend.pickFiles());
@@ -113,12 +109,11 @@ async function startAgain() {
 async function resume() {
   if (busy()) return;
   handed = false;
-  const own = dropped.splice(0);
-  const handoffs: Handoff[] = [];
-  for (let next; (next = await backend.takeHandoff()); ) if (next.paths.length) handoffs.push(next);
-  if (!handoffs.length) return addFiles(own);
-  const only = handoffs.length === 1 && !own.length ? tools.find((item) => item.id === handoffs[0]!.tool) : undefined;
-  await setFiles([...own, ...handoffs.flatMap((handoff) => handoff.paths)], only);
+  const handoff = await backend.takeHandoff(); // Rust joins the handoffs.
+  if (!handoff?.paths.length) return addFiles([...waiting]);
+  const only = waiting.size ? undefined : tools.find((item) => item.id === handoff.tool);
+  for (const path of handoff.paths) waiting.add(path);
+  await setFiles([...waiting], only);
 }
 
 // Home
@@ -234,7 +229,7 @@ function toolScreen(current: Tool) {
     checks.push(check);
     input.onchange = () => {
       values[id] = input.value.replace(/\s/g, "");
-      if (check()) grid?.read(values[id]);
+      if (check() || !values[id]) grid?.read(values[id]);
     };
 
     const toggle = () => {
@@ -258,6 +253,7 @@ function toolScreen(current: Tool) {
           grid = pageGrid({
             count,
             arrange,
+            all: !required && !split,
             value: values[id] ?? "",
             preview: (page) => backend.preview(file, page, passwords.get(file)),
             change: (value) => {
@@ -294,7 +290,7 @@ function fileList(current: Tool) {
       h("span", { className: "name", title: file }, name(file)),
       current.joins && files.length > 1 && action("up", "up", file, i === 0, () => swap(i, i - 1)),
       current.joins && files.length > 1 && action("down", "down", file, i === files.length - 1, () => swap(i, i + 1)),
-      action("remove", "close", file, false, () => void setFiles((asked?.paths ?? files).filter((other) => other !== file), current))));
+      action("remove", "close", file, false, () => void setFiles((asked ?? files).filter((other) => other !== file), current))));
   return h("section", { className: files.length ? "files" : "files empty", "aria-label": t("files.list") },
     files.length ? h("ol", {}, ...rows) : h("p", {}, t("files.empty")),
     button(t(files.length ? "files.add" : "home.choose"), () => void pick(), "secondary"));
@@ -380,7 +376,7 @@ async function run(current: Tool, inputs: string[], outputDir?: string) {
   const { outputs, failures } = await job.done;
   resultScreen(current, outputs, failures);
   // The user closed the password dialog: there is no result to read.
-  if ((handed || dropped.length) && !outputs.length && failures.every(({ code }) => code === "password_required" || code === "wrong_password")) await resume();
+  if ((handed || waiting.size) && !outputs.length && failures.every(({ code }) => code === "password_required" || code === "wrong_password")) await resume();
 }
 
 // Result
@@ -417,7 +413,7 @@ function resultScreen(current: Tool, outputs: string[], failures: Failure[], ope
           h("ul", {}, ...failed.map((file) => h("li", { title: file }, name(file)))),
           button(t(`next.${key}`), () => void next(code, failed), outputs.length || i ? "secondary" : "cta"));
       }),
-      button(t(handed || dropped.length ? "handoff.open" : "done.again"), () => void startAgain(), "link")));
+      button(t(handed || waiting.size ? "handoff.open" : "done.again"), () => void startAgain(), "link")));
   ring.light();
 }
 
@@ -436,10 +432,14 @@ await backend.onFiles((active) => {
   document.body.classList.toggle("over", active);
   ring.rouse(active);
 }, (paths) => void addFiles(paths));
-await backend.onHandoff(() => (busy() ? wait() : void resume()));
 tools = await backend.listTools().catch((error: unknown) => {
   app.textContent = t(`error.${toCode(error)}`);
   throw error;
+});
+await backend.onHandoff(() => {
+  handed = busy();
+  if (handed) sayWait();
+  else void resume();
 });
 homeScreen();
 await resume();

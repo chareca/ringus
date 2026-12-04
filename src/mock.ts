@@ -1,6 +1,7 @@
 // Development only: the commands of Rust for a normal browser. The file name selects the result:
 // "protegido" needs the password 1234, "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
-// "tarde" has a slow inspection, and "hojas" a slow page count.
+// "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
+// The address "/?tarde" has a slow list of tools.
 // "sinprograma" does not find markitdown.
 import type { Backend } from "./backend";
 import type { ErrorCode, FileInfo, Handoff, Option, Tool } from "./contract";
@@ -64,24 +65,33 @@ const fitting = (files: FileInfo[]) =>
 const handoffs = (): Handoff[] => JSON.parse(localStorage.getItem("handoff") ?? "[]");
 
 export const mock: Backend = {
-  listTools: async () => tools,
+  async listTools() {
+    if (location.search === "?tarde") await wait(700);
+    return tools;
+  },
   async inspect(paths) {
+    if (paths.length > 1000) return fail("unsupported_file");
     const files = paths.map(info);
     if (paths.some((path) => path.includes("tarde"))) await wait(700);
     return { files, tools: files.length ? fitting(files) : [] };
   },
   // The two windows are two pages of the same browser.
-  openMain: async (handoff) => localStorage.setItem("handoff", JSON.stringify([...handoffs(), handoff])),
+  async openMain(handoff) {
+    if (handoff.paths.some((path) => path.includes("tarde"))) await wait(700);
+    localStorage.setItem("handoff", JSON.stringify([...handoffs(), handoff]));
+  },
   setBusy: async (busy, failed) => console.info("set_busy", busy, failed),
   async takeHandoff() {
-    const [first = null, ...rest] = handoffs();
-    localStorage.setItem("handoff", JSON.stringify(rest));
-    return first;
+    const all = handoffs();
+    localStorage.setItem("handoff", "[]");
+    const tool = all.every((one) => one.tool === all[0]!.tool) ? all[0]?.tool : null;
+    return { tool: tool ?? null, paths: all.flatMap((one) => one.paths) };
   },
   async onHandoff(receive) {
     addEventListener("storage", (event) => event.key === "handoff" && receive());
   },
   async run(job, onProgress) {
+    if (job.inputs[0]!.includes("tarde")) await wait(700);
     const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);
     if (code && job.tool !== "repair") return fail(code);
     const options = tools.find((item) => item.id === job.tool)!.options.map((option) => option.id);

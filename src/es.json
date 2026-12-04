@@ -80,6 +80,7 @@
   "choice.dpi.300": "Alta (300 ppp)",
   "grid.label": "Páginas. Usá las flechas para recorrerlas.",
   "grid.loading": "Abriendo el archivo…",
+  "grid.all": "Todas las páginas",
   "grid.count": "{on} de {count} páginas",
   "grid.page": "Página {page}",
   "grid.back": "Mover la página {page} hacia atrás",

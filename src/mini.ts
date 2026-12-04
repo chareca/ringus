@@ -12,10 +12,10 @@ const main = document.querySelector("main")!;
 const notice = document.querySelector<HTMLElement>("#notice")!;
 let found: Inspection = { files: [], tools: [] };
 let busy = false;
-/** The files of the inspection that is open now. */
+/** The selection that Rust inspects now. A result for an older selection is late. */
 let asked: string[] | undefined;
-/** Files that arrived during a task. They open after it. */
-const later: string[] = [];
+/** Files that arrived and did not open. They stay here until an inspection with them opens. */
+const waiting = new Set<string>();
 /** The window shows a result. The next files do not go with the old ones. */
 let finished = false;
 let draw = () => {};
@@ -45,27 +45,28 @@ function empty() {
   asked = undefined;
   finished = false;
   state(() => show(true, [h("h1", { className: "big" }, t("home.drop")), button(t("home.choose"), async () => inspect(await backend.pickFiles()), "cta")]));
-  void inspect(later.splice(0));
+  void inspect([...waiting]);
 }
 
-function wait(files: string[]) {
-  later.push(...files);
+function sayWait() {
   notice.textContent = t("handoff.wait");
 }
 
 async function inspect(added: string[]) {
   if (!added.length) return;
-  if (busy) return wait(added);
+  for (const path of added) waiting.add(path);
+  if (busy) return sayWait();
   notice.textContent = t("mini.looking");
-  const before = finished;
-  const request = (asked = [...new Set([...(asked ?? (finished ? [] : paths())), ...added])]);
+  const request = (asked = [...new Set([...(asked ?? (finished ? [] : paths())), ...waiting])]);
   const result = await backend.inspect(request).catch((error: unknown) => {
     if (asked === request) asked = undefined;
+    for (const path of request) waiting.delete(path); // If not, the next inspection fails too.
     throw error;
   });
   if (asked !== request) return; // There are newer files.
   asked = undefined;
-  if (busy || (finished && !before)) return wait(request.filter((path) => !paths().includes(path)));
+  if (busy) return sayWait();
+  for (const path of request) waiting.delete(path);
   found = result;
   finished = false;
   const fitting = found.tools.flatMap((id) => tools.find((tool) => tool.id === id) ?? []);
@@ -76,12 +77,15 @@ async function inspect(added: string[]) {
     h("div", { className: "tools" }, ...fitting.map((tool, i) => button(t(`tool.${tool.id}`), () => void use(tool), i ? "secondary" : "cta")))));
 }
 
-async function handoff(tool: string) {
-  await backend.openMain({ tool, paths: paths() });
-  if (!busy) empty();
+async function handoff(tool: string, files = paths()) {
+  if (busy) return;
+  busy = true; // The files that arrive now wait.
+  await backend.openMain({ tool, paths: files }).finally(() => (busy = false));
+  empty();
 }
 
 async function use(tool: Tool) {
+  if (busy) return;
   if (!tool.quick || found.files.some((file) => file.locked)) return handoff(tool.id);
   busy = true;
   let part = 0;
@@ -109,6 +113,7 @@ async function use(tool: Tool) {
   const { outputs, failures } = await job.done;
   busy = false;
   finished = true;
+  asked = undefined; // A late inspection does not replace a result.
 
   const [failure] = failures;
   const title = !failure ? "title" : outputs.length ? "partial" : failure.code === "cancelled" ? "cancelled" : "failed";
@@ -116,8 +121,8 @@ async function use(tool: Tool) {
     const result = outputs.length === 1 ? filesLabel([{ path: outputs[0]!, kind: "pdf", locked: false }]) : h("p", {}, t("mini.new_files", { count: outputs.length }));
     show(false, [h("h1", { className: "big" }, t(`done.${title}`)), ...(outputs.length ? [result] : [])],
       ...(outputs.length ? [button(t("done.reveal"), () => void backend.reveal(outputs), "cta")] : []),
-      ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), button(t("mini.main"), () => void handoff(tool.id), "secondary")] : []),
-      button(t(later.length ? "handoff.open" : "mini.new"), empty, outputs.length || failure ? "link" : "cta"));
+      ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), button(t("mini.main"), () => void handoff(tool.id, failures.flatMap((f) => f.files)), "secondary")] : []),
+      button(t(waiting.size ? "handoff.open" : "mini.new"), empty, outputs.length || failure ? "link" : "cta"));
   });
 }
 
