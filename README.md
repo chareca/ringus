@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/icon.svg" width="144" alt="">
+  <img src="public/icon.svg" width="144" alt="Ringus icon">
 </p>
 
 <h1 align="center">Ringus by RONUS</h1>
@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-7E1F18" alt="macOS, Windows and Linux">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-F5803E" alt="License: GPL-3.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFC65C" alt="License: GPL-3.0"></a>
   <a href="https://github.com/chareca/ringus/actions/workflows/ci.yml"><img src="https://github.com/chareca/ringus/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
 </p>
 
