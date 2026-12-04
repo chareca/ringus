@@ -1,0 +1,52 @@
+[package]
+name = "ringus"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+default-run = "ringus"
+
+[[bin]]
+name = "ringus"
+path = "src/main.rs"
+# The tests use the library. On Windows, a test binary with Tauri does not start.
+test = false
+
+[[bin]]
+name = "ringus-cli"
+path = "src/bin/ringus-cli.rs"
+test = false
+
+[features]
+# A release build must use this feature: then the app uses the files of dist/ and not devUrl.
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+# Git commit, not the 0.8.0 release: 0.8.0 does not compile with MSVC (issue 284) and has no rewrite_images.
+# No "brotli" feature: CVE-2026-111497 (issue 278). No "js" feature: a PDF must not run scripts.
+mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "80e7792bc1b1b620fa03816fccf02ab4b7db7a1b", default-features = false, features = ["base14-fonts", "docx-output", "img", "tesseract"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+# The same minor versions as the packages in package.json: the Tauri CLI compares them.
+tauri = { version = "~2.12", features = ["tray-icon"] }
+tauri-plugin-dialog = "~2.8"
+tauri-plugin-opener = "~2.7"
+
+# macOS itself starts an app only one time.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri-plugin-single-instance = "~2.5"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# MuPDF does the long work.
+[profile.release.package.mupdf-sys]
+opt-level = 3

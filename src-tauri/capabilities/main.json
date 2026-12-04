@@ -1,0 +1,21 @@
+{
+  "identifier": "main",
+  "description": "The main window",
+  "windows": ["main"],
+  "permissions": [
+    "allow-list-tools",
+    "allow-inspect",
+    "allow-run",
+    "allow-cancel",
+    "allow-set-busy",
+    "allow-page-count",
+    "allow-preview",
+    "allow-take-handoff",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "dialog:allow-open",
+    "opener:allow-reveal-item-in-dir"
+  ]
+}
