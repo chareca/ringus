@@ -1,0 +1,76 @@
+import { expect, test } from "vitest";
+import cargo from "../src-tauri/Cargo.toml?raw";
+import { version } from "../package.json";
+import en from "./en.json";
+import es from "./es.json";
+import { tools } from "./mock";
+import { arrangement, formatPages, parsePages, togglePage } from "./pages";
+import { createFire } from "./fire";
+import { shorten } from "./dom";
+
+test("a page list keeps its order and its parts", () => {
+  for (const list of ["1-3,5", "5,1-2", "1-3,4-10", "7"]) expect(formatPages(parsePages(list, 10)!)).toBe(list);
+  for (const bad of ["", "0", "3-1", "11", "1,,2", "a", "5@45"]) expect(parsePages(bad, 10)).toBeNull();
+});
+
+test("a page list has a maximum of 100000 pages, as in Rust", () => {
+  expect(parsePages("1-99999,1")).toHaveLength(100_000);
+  expect(parsePages("1-99999,1-2")).toBeNull();
+});
+
+test("a rotated page is a part of its own", () => {
+  expect(formatPages([{ page: 1 }, { page: 2 }, { page: 3, rotation: 90 }, { page: 4 }])).toBe("1-2,3@90,4");
+});
+
+test("the cards of the grid keep the order, the rotation and the removed pages", () => {
+  const show = (text: string) => arrangement(text, 5).map(({ page, rotation, on }) => `${on ? "" : "-"}${page}${rotation ? `@${rotation}` : ""}`).join(" ");
+  expect(show("")).toBe("1 2 3 4 5");
+  expect(show("2,1,3@90,5")).toBe("2 1 3@90 -4 5");
+  expect(show("3")).toBe("-1 -2 3 -4 -5");
+});
+
+test("toggle adds a page in the document order and removes it again", () => {
+  const added = togglePage([{ page: 1 }, { page: 3 }], 2);
+  expect(formatPages(added)).toBe("1-3");
+  expect(formatPages(togglePage(added, 2))).toBe("1,3");
+});
+
+test("a long file name keeps its start and its extension", () => {
+  expect(shorten("corto.pdf")).toBe("corto.pdf");
+  expect(shorten("contrato-alquiler-2026.pdf")).toBe("contrato-a…2026.pdf");
+});
+
+// WCAG 2.3.1: a flash is a general or red change on 25 % of 341 x 256 px. A cell has a maximum of 8 x 8 px.
+test.each([false, true])("the fire does not flash (files above the window: %s)", (roused) => {
+  const limit = (341 * 256 * 0.25) / 64;
+  const fire = createFire();
+  fire.light(1);
+  fire.rouse(roused);
+  for (let i = 0; i < 30; i++) fire.step();
+  const linear = (value: number) => ((value / 255 + 0.055) / 1.055) ** 2.4;
+  const light = (c: number) => 0.2126 * linear(c & 255) + 0.7152 * linear((c >> 8) & 255) + 0.0722 * linear((c >> 16) & 255);
+  const red = (c: number) => (c & 255) / ((c & 255) + ((c >> 8) & 255) + ((c >> 16) & 255) || 1) > 0.6;
+  let most = 0;
+  for (let i = 0; i < 240; i++) {
+    const before = fire.pixels.slice();
+    fire.step();
+    const count = (changed: (old: number, now: number) => boolean) => before.filter((old, at) => old !== fire.pixels[at] && changed(old, fire.pixels[at]!)).length;
+    most = Math.max(most, count((old, now) => light(now) - light(old) >= 0.1), count((old, now) => light(old) - light(now) >= 0.1), count((old, now) => red(now) && !red(old)));
+  }
+  expect(most).toBeLessThan(limit);
+});
+
+test("Settings shows the version of the app", () => {
+  expect(cargo).toContain(`\nversion = "${version}"\n`);
+});
+
+test("the two languages have the same texts, also for each tool and option", () => {
+  expect(Object.keys(en)).toEqual(Object.keys(es));
+  for (const { id, options } of tools) {
+    expect(es).toHaveProperty([`tool.${id}`]);
+    for (const option of options) {
+      expect(es).toHaveProperty([`option.${option.id}`]);
+      for (const choice of option.choices ?? []) expect(es).toHaveProperty([`choice.${option.id}.${choice}`]);
+    }
+  }
+});

@@ -1,0 +1,5 @@
+#!/bin/sh
+# The Rust tests build MuPDF, which is slow. CI runs them.
+set -e
+node_modules/.bin/tsc
+node_modules/.bin/vitest run < /dev/null

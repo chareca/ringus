@@ -1,0 +1,18 @@
+{
+  "identifier": "mini",
+  "description": "The small window near the icon in the menu bar",
+  "windows": ["mini"],
+  "permissions": [
+    "allow-list-tools",
+    "allow-inspect",
+    "allow-run",
+    "allow-cancel",
+    "allow-set-busy",
+    "allow-open-main",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "dialog:allow-open",
+    "opener:allow-reveal-item-in-dir"
+  ]
+}

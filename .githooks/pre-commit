@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Find secrets in the staged changes and examine the staged files. "pnpm install" activates these hooks.
+set -euo pipefail
+scripts/gitleaks.sh git --pre-commit --staged --redact --no-banner --log-level error
+# ponytail: the lint reads the files on the disk, not the staged parts. CI examines the commit.
+staged() { git diff --cached --name-only --diff-filter=ACMR -z -- "$@"; }
+staged '*.ts' '*.js' | xargs -0 sh -c '[ $# = 0 ] || node_modules/.bin/oxlint --deny-warnings "$@"' sh
+if command -v rustfmt > /dev/null; then
+  staged '*.rs' | xargs -0 sh -c '[ $# = 0 ] || rustfmt --check --edition 2024 "$@"' sh
+fi

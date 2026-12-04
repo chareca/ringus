@@ -1,0 +1,145 @@
+// Development only: the commands of Rust for a normal browser. The file name selects the result:
+// "protegido" needs the password 1234, "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
+// "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
+// The address "/?tarde" has a slow list of tools.
+// "sinprograma" does not find markitdown.
+import type { Backend } from "./backend";
+import type { ErrorCode, FileInfo, Handoff, Option, Tool } from "./contract";
+
+const choice = (id: string, ...choices: string[]): Option => ({ id, kind: "choice", choices, required: false });
+const pages = (required = false): Option => ({ id: "pages", kind: "pages", required });
+const tool = (id: string, family: Tool["family"], options: Option[] = [], more: Partial<Tool> = {}): Tool =>
+  ({ id, family, joins: false, quick: false, options, ...more });
+
+export const tools: Tool[] = [
+  tool("merge", "organize", [], { joins: true, quick: true }),
+  tool("split", "organize", [choice("mode", "each", "ranges"), pages()], { quick: true }),
+  tool("remove", "organize", [pages(true)]),
+  tool("extract", "organize", [pages(true)]),
+  tool("organize", "organize", [pages(true)]),
+  tool("rotate", "organize", [choice("angle", "90", "180", "270"), pages()]),
+  tool("compress", "optimize", [choice("level", "medium", "low", "high")], { quick: true }),
+  tool("repair", "optimize", [], { quick: true }),
+  tool("image_to_pdf", "convert", [choice("size", "fit", "a4"), choice("margin", "none", "small", "large")], { joins: true, quick: true }),
+  tool("pdf_to_image", "convert", [choice("mode", "pages", "images"), choice("dpi", "150", "300")], { quick: true }),
+  tool("to_markdown", "convert", [], { quick: true }),
+  tool("protect", "security", [{ id: "new_password", kind: "password", required: true }]),
+  tool("unlock", "security"),
+];
+
+const fail = (code: ErrorCode) => Promise.reject(code);
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const cancelled = new Set<string>();
+
+function check(path: string, password?: string): ErrorCode | undefined {
+  if (path.includes("protegido") && password !== "1234") return password ? "wrong_password" : "password_required";
+  return path.includes("roto") ? "damaged_file" : undefined;
+}
+
+function info(path: string): FileInfo {
+  const type = path.split(".").pop()!.toLowerCase();
+  return { path, kind: type === "pdf" ? "pdf" : ["jpg", "png"].includes(type) ? "image" : ["docx", "xlsx", "html"].includes(type) ? "document" : "unsupported", locked: path.includes("protegido") };
+}
+
+/** The rules of src-tauri/src/tools.rs, in the same order. */
+const RULES: { id: string; kinds?: FileInfo["kind"][]; locked?: boolean; min?: number; max?: number }[] = [
+  { id: "unlock", locked: true },
+  { id: "image_to_pdf", kinds: ["image"] },
+  { id: "merge", kinds: ["pdf", "image"], min: 2 },
+  { id: "compress" },
+  { id: "split" },
+  { id: "organize", max: 1 },
+  { id: "to_markdown", kinds: ["pdf", "document"], locked: false },
+  { id: "pdf_to_image" },
+  { id: "rotate" },
+  { id: "extract", max: 1 },
+  { id: "remove", max: 1 },
+  { id: "protect", locked: false },
+  { id: "repair" },
+];
+const fitting = (files: FileInfo[]) =>
+  RULES.filter(({ kinds = ["pdf"], locked, min = 1, max = Infinity }) =>
+    files.length >= min && files.length <= max && files.every((file) => kinds.includes(file.kind) && (locked ?? file.locked) === file.locked),
+  ).map((rule) => rule.id);
+
+const handoffs = (): Handoff[] => JSON.parse(localStorage.getItem("handoff") ?? "[]");
+
+export const mock: Backend = {
+  async listTools() {
+    if (location.search === "?tarde") await wait(700);
+    return tools;
+  },
+  async inspect(paths) {
+    if (paths.length > 1000) return fail("unsupported_file");
+    const files = paths.map(info);
+    if (paths.some((path) => path.includes("tarde"))) await wait(700);
+    return { files, tools: files.length ? fitting(files) : [] };
+  },
+  // The two windows are two pages of the same browser.
+  async openMain(handoff) {
+    if (handoff.paths.some((path) => path.includes("tarde"))) await wait(700);
+    localStorage.setItem("handoff", JSON.stringify([...handoffs(), handoff]));
+  },
+  setBusy: async (busy, failed) => console.info("set_busy", busy, failed),
+  async takeHandoff() {
+    const all = handoffs();
+    localStorage.setItem("handoff", "[]");
+    const tool = all.every((one) => one.tool === all[0]!.tool) ? all[0]?.tool : null;
+    return { tool: tool ?? null, paths: all.flatMap((one) => one.paths) };
+  },
+  async onHandoff(receive) {
+    addEventListener("storage", (event) => event.key === "handoff" && receive());
+  },
+  async run(job, onProgress) {
+    if (job.inputs[0]!.includes("tarde")) await wait(700);
+    const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);
+    if (code && job.tool !== "repair") return fail(code);
+    const options = tools.find((item) => item.id === job.tool)!.options.map((option) => option.id);
+    if (Object.keys(job.options).some((id) => !options.includes(id))) return fail("invalid_option");
+    if (job.inputs[0]!.includes("lectura") && !job.outputDir) return fail("cannot_write");
+    if (job.inputs[0]!.includes("sinprograma") && job.tool === "to_markdown") return fail("missing_program");
+    const total = job.inputs[0]!.includes("lento") ? 200 : 10;
+    for (let done = 0; done <= total; done++) {
+      if (cancelled.has(job.id)) return fail("cancelled");
+      onProgress({ done, total });
+      await wait(50);
+    }
+    return [(job.outputDir ? `${job.outputDir}/${job.inputs[0]!.split("/").pop()}` : job.inputs[0]!).replace(/\.\w+$/, job.tool === "to_markdown" ? ".md" : `-${job.tool}.pdf`)];
+  },
+  cancel: async (id) => void cancelled.add(id),
+  async pageCount(path, password) {
+    if (path.includes("hojas")) await wait(700);
+    const code = check(path, password);
+    return code ? fail(code) : 12;
+  },
+  async preview(_path, page) {
+    const canvas = Object.assign(document.createElement("canvas"), { width: 240, height: page % 5 ? 340 : 170 });
+    const pen = canvas.getContext("2d")!;
+    pen.fillStyle = "#fff";
+    pen.fillRect(0, 0, 240, 340);
+    pen.fillStyle = "#333";
+    pen.font = "bold 22px sans-serif";
+    pen.fillText(`Capítulo ${page}`, 24, 44);
+    pen.fillStyle = "#bbb";
+    for (let y = 66; y < canvas.height - 24; y += 14) pen.fillRect(24, y, 110 + ((y * page * 7) % 82), 5);
+    return (await new Promise<Blob>((done) => canvas.toBlob((blob) => done(blob!)))).arrayBuffer();
+  },
+  pickFiles: () =>
+    new Promise((done) => {
+      const input = Object.assign(document.createElement("input"), { type: "file", multiple: true });
+      input.onchange = () => done([...input.files!].map((file) => `/demo/${file.name}`));
+      input.oncancel = () => done([]);
+      input.click();
+    }),
+  pickFolder: async () => "/demo/otra",
+  reveal: async (paths) => console.info("reveal", paths),
+  async onFiles(over, drop) {
+    addEventListener("dragover", (event) => (event.preventDefault(), over(true)));
+    addEventListener("dragleave", () => over(false));
+    addEventListener("drop", (event) => {
+      event.preventDefault();
+      over(false);
+      drop([...event.dataTransfer!.files].map((file) => `/demo/${file.name}`));
+    });
+  },
+};

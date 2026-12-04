@@ -1,0 +1,356 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::{
+    env,
+    process::ExitCode,
+    sync::{Mutex, MutexGuard},
+};
+
+use ringus::{
+    cli,
+    jobs::Jobs,
+    tools::{self, ErrorCode, Inspection, Job, Progress, TOOLS, Tool},
+    windows::{Handoff, Windows},
+    worker,
+};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, Rect, RunEvent, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    ipc::{Channel, Response},
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    window::Color,
+};
+
+#[cfg(all(dev, not(debug_assertions)))]
+compile_error!(
+    "A release build needs `--features custom-protocol`. Without it, the app loads devUrl."
+);
+
+type Waiting = Mutex<Option<Handoff>>;
+
+const BACKGROUND: Color = Color(0x0B, 0x09, 0x08, 0xFF);
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--worker") {
+        worker::main();
+        return ExitCode::SUCCESS;
+    }
+    // "--tray": start without a window, for example when the computer starts.
+    let hidden = args.first().is_some_and(|arg| arg == "--tray");
+    let jobs = match env::current_exe() {
+        Ok(exe) => Jobs::new(exe),
+        Err(_) => return ExitCode::FAILURE,
+    };
+    if !args.is_empty() && !hidden {
+        return cli::main(args, &jobs);
+    }
+
+    let builder = tauri::Builder::default();
+    // This must be the first plugin. The second process stops, and the first one shows its window.
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        in_background(app, |app| show_main(&app));
+    }));
+    let app = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(jobs)
+        .manage(Waiting::default())
+        .manage(Mutex::<Windows>::default())
+        .invoke_handler(tauri::generate_handler![
+            list_tools,
+            inspect,
+            run,
+            cancel,
+            page_count,
+            preview,
+            open_main,
+            set_busy,
+            take_handoff
+        ])
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            create_tray(app.handle())?;
+            if !hidden {
+                show_main(app.handle())?;
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if windows(window.app_handle()).close(window.label()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    leave_dock(window.app_handle(), window.label());
+                }
+            }
+            WindowEvent::Destroyed => {
+                windows(window.app_handle()).destroyed(window.label());
+                leave_dock(window.app_handle(), window.label());
+            }
+            _ => {}
+        })
+        .build(tauri::generate_context!());
+    let Ok(app) = app else {
+        return ExitCode::FAILURE;
+    };
+    app.run(|app, event| match event {
+        // Without a code, the last window closed. The app stays in the menu bar.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            let _ = show_main(app);
+        }
+        RunEvent::Exit => app.state::<Jobs>().stop(),
+        _ => {}
+    });
+    ExitCode::SUCCESS
+}
+
+fn windows(app: &AppHandle) -> MutexGuard<'_, Windows> {
+    app.state::<Mutex<Windows>>().inner().lock().unwrap()
+}
+
+/// The Dock shows the icon only while the main window is open.
+fn leave_dock(app: &AppHandle, label: &str) {
+    #[cfg(target_os = "macos")]
+    if label == "main" {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, label);
+}
+
+fn create_tray(app: &AppHandle) -> tauri::Result<()> {
+    let item = |id, text| MenuItem::with_id(app, id, text, true, None::<&str>);
+    let spanish = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("es"));
+    let (open, quit) = if spanish {
+        ("Abrir Ringus", "Salir")
+    } else {
+        ("Open Ringus", "Quit")
+    };
+    let menu = Menu::with_items(app, &[&item("main", open)?])?;
+    // Linux does not report a click on the icon.
+    if cfg!(target_os = "linux") {
+        menu.append(&item("mini", "Mini")?)?;
+    }
+    menu.append(&item("quit", quit)?)?;
+    // macOS gives a template icon the color of the menu bar. The other systems show the color icon.
+    let icon = if cfg!(target_os = "macos") {
+        tauri::include_image!("icons/tray.png")
+    } else {
+        tauri::include_image!("icons/32x32.png")
+    };
+    TrayIconBuilder::new()
+        .icon(icon)
+        .icon_as_template(true)
+        .tooltip("Ringus")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "main" => in_background(app, |app| show_main(&app)),
+            "mini" => in_background(app, |app| toggle_mini(&app, None)),
+            _ => app.exit(0),
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                in_background(tray.app_handle(), move |app| toggle_mini(&app, Some(rect)));
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+/// On Windows, an event handler that creates a window blocks the app.
+fn in_background(
+    app: &AppHandle,
+    work: impl FnOnce(AppHandle) -> tauri::Result<()> + Send + 'static,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || work(app));
+}
+
+fn toggle_mini(app: &AppHandle, icon: Option<Rect>) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("mini") {
+        if windows(app).show("mini") {
+            window.show()?;
+            return window.set_focus();
+        }
+        let busy = windows(app).close("mini");
+        return if busy {
+            window.hide()
+        } else {
+            window.destroy()
+        };
+    }
+    if windows(app).show("main") {
+        return show_main(app);
+    }
+    let window = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("mini.html".into()))
+        .title("Ringus")
+        .inner_size(360.0, 440.0)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .accept_first_mouse(true)
+        .background_color(BACKGROUND)
+        .visible(false)
+        .build()?;
+    if let Some(icon) = icon {
+        let icon_position = icon.position.to_physical::<f64>(1.0);
+        let icon_size = icon.size.to_physical::<f64>(1.0);
+        let center = icon_position.x + icon_size.width / 2.0;
+        if let Some(monitor) = app.monitor_from_point(center, icon_position.y)? {
+            // The new window can be on a different monitor, so calculate its size for this one.
+            let (width, height) = (
+                360.0 * monitor.scale_factor(),
+                440.0 * monitor.scale_factor(),
+            );
+            let area = monitor.work_area();
+            let (left, top) = (area.position.x as f64, area.position.y as f64);
+            let (right, bottom) = (left + area.size.width as f64, top + area.size.height as f64);
+            // The icon is at the top on macOS, and usually at the bottom on Windows.
+            let y = if icon_position.y < (top + bottom) / 2.0 {
+                top
+            } else {
+                bottom - height
+            };
+            let x = (center - width / 2.0).min(right - width).max(left);
+            window.set_position(PhysicalPosition::new(x, y))?;
+        }
+    }
+    window.show()?;
+    window.set_focus()
+}
+
+fn show_main(app: &AppHandle) -> tauri::Result<()> {
+    windows(app).show("main");
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
+    let window = match app.get_webview_window("main") {
+        Some(window) => window,
+        None => {
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Ringus")
+                    .inner_size(1100.0, 720.0)
+                    .min_inner_size(360.0, 480.0)
+                    .background_color(BACKGROUND);
+            // No title bar: the three buttons are above the content, in the row of the search (style.css).
+            #[cfg(target_os = "macos")]
+            let window = window
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(16.0, 32.0));
+            window.build()?
+        }
+    };
+    window.unminimize()?;
+    window.show()?;
+    window.set_focus()
+}
+
+/// The jobs wait for a worker process, so they do not run on the threads of the async runtime.
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&Jobs) -> Result<T, ErrorCode> + Send + 'static,
+) -> Result<T, ErrorCode> {
+    let result = tauri::async_runtime::spawn_blocking(move || work(&app.state::<Jobs>())).await;
+    result.unwrap_or(Err(ErrorCode::Internal))
+}
+
+#[tauri::command]
+fn list_tools() -> &'static [Tool] {
+    TOOLS
+}
+
+#[tauri::command]
+async fn inspect(app: AppHandle, paths: Vec<String>) -> Result<Inspection, ErrorCode> {
+    blocking(app, |jobs| jobs.inspect(paths)).await
+}
+
+#[tauri::command]
+async fn run(
+    app: AppHandle,
+    job: Job,
+    progress: Channel<Progress>,
+) -> Result<Vec<std::path::PathBuf>, ErrorCode> {
+    blocking(app, move |jobs| {
+        jobs.run(job, |step| {
+            let _ = progress.send(step);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel(jobs: State<Jobs>, id: String) {
+    jobs.cancel(&id);
+}
+
+#[tauri::command]
+async fn page_count(
+    app: AppHandle,
+    path: String,
+    password: Option<String>,
+) -> Result<usize, ErrorCode> {
+    blocking(app, |jobs| jobs.page_count(path, password)).await
+}
+
+#[tauri::command]
+async fn preview(
+    app: AppHandle,
+    path: String,
+    page: usize,
+    password: Option<String>,
+) -> Result<Response, ErrorCode> {
+    blocking(app, move |jobs| jobs.preview(path, page, password))
+        .await
+        .map(Response::new)
+}
+
+#[tauri::command]
+async fn open_main(app: AppHandle, handoff: Handoff) -> Result<(), ErrorCode> {
+    if handoff
+        .tool
+        .as_ref()
+        .is_some_and(|tool| tools::find(tool).is_none())
+    {
+        return Err(ErrorCode::InvalidOption);
+    }
+    {
+        let waiting = app.state::<Waiting>();
+        let mut waiting = waiting.lock().unwrap();
+        *waiting = Some(Handoff::join(waiting.take(), handoff));
+    }
+    show_main(&app)
+        .and_then(|()| app.emit_to("main", "handoff", ()))
+        .map_err(|_| ErrorCode::Internal)
+}
+
+#[tauri::command]
+async fn set_busy(window: WebviewWindow, busy: bool, failed: bool) -> Result<(), ErrorCode> {
+    let finished = windows(window.app_handle()).set_busy(window.label(), busy, failed);
+    if finished {
+        window.destroy().map_err(|_| ErrorCode::Internal)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn take_handoff(waiting: State<Waiting>) -> Option<Handoff> {
+    waiting.lock().unwrap().take()
+}
