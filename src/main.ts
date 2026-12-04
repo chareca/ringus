@@ -71,6 +71,7 @@ async function setFiles(paths: string[], next: Tool | undefined) {
   const unique = [...new Set(paths)];
   const request = (asked = { paths: unique });
   const before = tool;
+  const from = screen;
   if (unique.length) notice.textContent = t("mini.looking");
   const result = unique.length
     ? await backend.inspect(unique).catch((error: unknown) => {
@@ -80,7 +81,8 @@ async function setFiles(paths: string[], next: Tool | undefined) {
     : { files: [], tools: [] };
   if (asked !== request) return; // The user changed the files during the inspection.
   asked = undefined;
-  if (busy()) {
+  if (busy() || (screen === "result" && from !== "result")) {
+    // A task started during the inspection, and it can be complete now.
     const fresh = unique.filter((path) => !files.includes(path));
     if (fresh.length) wait(fresh);
     return;

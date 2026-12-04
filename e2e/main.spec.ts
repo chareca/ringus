@@ -242,6 +242,22 @@ for (const path of ["/", "/mini.html"]) {
     await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
     await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
   });
+
+  test(`${path}: a late inspection does not replace a result`, async ({ page }) => {
+    await page.goto(path);
+    await choose(page, "lectura.pdf"); // This task fails immediately.
+    if (path === "/") await page.locator(".drop .cta").click();
+    const start = page.locator(path === "/" ? "form .cta" : ".tools .cta");
+    await expect(start).toBeVisible();
+    await drag(page, "drop", "tarde.pdf");
+    await start.click();
+    const result = page.getByRole("heading", { name: "No se pudo" });
+    await expect(result).toBeVisible();
+    await page.waitForTimeout(1000);
+    await expect(result).toBeVisible();
+    await page.getByRole("button", { name: path === "/" ? "Empezar de nuevo" : "Otros archivos" }).click();
+    await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
+  });
 }
 
 for (const [answer, name] of [["Cancelar", "when the dialog closes"], ["Abrir", "after the result"]] as const) {

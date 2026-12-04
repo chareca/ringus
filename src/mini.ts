@@ -57,6 +57,7 @@ async function inspect(added: string[]) {
   if (!added.length) return;
   if (busy) return wait(added);
   notice.textContent = t("mini.looking");
+  const before = finished;
   const request = (asked = [...new Set([...(asked ?? (finished ? [] : paths())), ...added])]);
   const result = await backend.inspect(request).catch((error: unknown) => {
     if (asked === request) asked = undefined;
@@ -64,7 +65,7 @@ async function inspect(added: string[]) {
   });
   if (asked !== request) return; // There are newer files.
   asked = undefined;
-  if (busy) return wait(request.filter((path) => !paths().includes(path)));
+  if (busy || (finished && !before)) return wait(request.filter((path) => !paths().includes(path)));
   found = result;
   finished = false;
   const fitting = found.tools.flatMap((id) => tools.find((tool) => tool.id === id) ?? []);
