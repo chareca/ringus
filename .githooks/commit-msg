@@ -1,0 +1,5 @@
+#!/bin/sh
+# Conventional Commits (CLAUDE.md). Git writes the messages of merges, reverts and fixups.
+head -n 1 "$1" | grep -qE '^((feat|fix|refactor|perf|test|docs|style|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: .|Merge |Revert "|(fixup|squash|amend)! )' && exit
+echo 'Write the message as "type(module): summary". Example: fix(cart): stop negative quantities' >&2
+exit 1
