@@ -1,11 +1,13 @@
 # Lint, type check, test and build each pull request and each push to main (CLAUDE.md).
+# macOS and Windows are slow: they run only for a release (release.yml) or when a person starts this workflow.
 name: CI
 
 on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch: # For a branch without a pull request.
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -50,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60 # A clean build of MuPDF on Windows takes approximately 20 minutes.
     steps:
