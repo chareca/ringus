@@ -27,8 +27,12 @@ unpack() { # Make sure that the SHA-256 of $1 is correct. Then extract it to $2.
   tar -xzf "$tmp/$1" -C "$2"
 }
 
-finish() { # If the installation is not complete, restore the old app.
-  if [ ! -e "$tmp/old" ] || { rm -rf "$target" && mv "$tmp/old" "$target"; }; then rm -rf "$tmp"; fi
+finish() { # If the installation is not complete, restore the old app and its programs.
+  if [ -e "$tmp/old" ]; then
+    { rm -rf "$target" && mv "$tmp/old" "$target"; } || return
+    for file in "$tmp/programs/"*; do [ ! -e "$file" ] || mv -f "$file" "$bin/" || return; done
+  fi
+  rm -rf "$tmp"
 }
 
 main() {
@@ -77,6 +81,10 @@ main() {
     rm "$tmp/app/share/applications/Ringus.desktop.old"
     cp -R "$tmp/app/share" "$HOME/.local/"
   fi
+  mkdir "$tmp/programs"
+  for file in "$tmp/app/bin/"*; do
+    if [ -e "$bin/${file##*/}" ]; then cp -p "$bin/${file##*/}" "$tmp/programs/"; fi
+  done
   if [ -e "$target" ]; then mv "$target" "$tmp/old"; fi
   mv "$new" "$target"
   mv -f "$tmp/app/bin/"* "$bin/"

@@ -33,6 +33,12 @@ chmod +x "$tmp/fake/mv"
 if run --without markitdown; then exit 1; fi
 test -f "$tmp/my home/.local/lib/Ringus/old"
 test -f "$tmp/my home/.local/bin/ringus"
+# The same after the new program is in its place.
+echo "old program" > "$tmp/my home/.local/bin/ringus"
+printf '#!/bin/sh\ncase "$*" in *replaced*) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "$tmp/fake/mv"
+if run --without markitdown; then exit 1; fi
+test -f "$tmp/my home/.local/lib/Ringus/old"
+grep -qx "old program" "$tmp/my home/.local/bin/ringus"
 rm "$tmp/fake/mv"
 run --without markitdown
 test ! -e "$tmp/my home/.local/lib/Ringus/old"

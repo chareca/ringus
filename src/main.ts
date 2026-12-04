@@ -68,6 +68,7 @@ function sayWait() {
 async function setFiles(paths: string[], next: Tool | undefined) {
   const request = (asked = [...new Set(paths)]);
   const before = tool;
+  const order = files.join("\n");
   if (request.length) notice.textContent = t("mini.looking");
   const result = request.length
     ? await backend.inspect(request).catch((error: unknown) => {
@@ -80,8 +81,8 @@ async function setFiles(paths: string[], next: Tool | undefined) {
   asked = undefined;
   if (busy()) return sayWait();
   for (const path of request) waiting.delete(path);
-  // The user can change the order during the inspection.
-  const ordered = [...files.filter((path) => request.includes(path)), ...request.filter((path) => !files.includes(path))];
+  // If the user changed the order during the inspection, that order stays.
+  const ordered = files.join("\n") === order ? request : [...files.filter((path) => request.includes(path)), ...request.filter((path) => !files.includes(path))];
   if (ordered.join("\n") !== files.join("\n")) delete values.pages;
   files = ordered;
   found = result;
@@ -105,8 +106,11 @@ async function startAgain() {
   await resume();
 }
 
-/** Opens the files that wait: from the mini window, and from a drop during a task. */
-async function resume() {
+/** Opens the files that wait: from the mini window, and from a drop during a task. One call at a time. */
+let resuming = Promise.resolve();
+const resume = () => (resuming = resuming.then(openWaiting, openWaiting));
+
+async function openWaiting() {
   if (busy()) return;
   handed = false;
   const handoff = await backend.takeHandoff(); // Rust joins the handoffs.

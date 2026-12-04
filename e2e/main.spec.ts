@@ -500,3 +500,16 @@ for (const path of ["/", "/mini.html"]) {
     await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
   });
 }
+
+test("the files of the mini window keep their order and their tool", async ({ page, context }) => {
+  const mini = await context.newPage();
+  await page.goto("/");
+  await choose(page, "a.pdf", "b.pdf");
+  await expect(page.locator(".drop")).toContainText("2 PDF");
+  await mini.goto("/");
+  const send = (tool: string, ...paths: string[]) =>
+    mini.evaluate(([tool, paths]) => localStorage.setItem("handoff", JSON.stringify([{ tool, paths }])), [tool, paths] as const);
+  await send("merge", "/demo/b.pdf", "/demo/a.pdf");
+  await expect(page.getByRole("heading", { name: "Unir PDF" })).toBeVisible();
+  await expect(page.locator(".files .name")).toHaveText(["b.pdf", "a.pdf"]);
+});
