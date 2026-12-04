@@ -93,7 +93,7 @@ export type ErrorCode =
  * rotate: angle(90,180,270) pages | compress Q: level(medium,low,high) | repair Q
  * protect: new_password* (not for locked files) | unlock (only for locked files)
  * image_to_pdf Q: size(fit,a4) margin(none,small,large) | pdf_to_image Q: mode(pages,images) dpi(150,300)
- * to_markdown Q (PDF files and documents). It uses Microsoft markitdown. Error "missing_program": it is not installed.
+ * to_markdown Q (PDF files and documents). It uses Microsoft markitdown. Error "missing_program": the installation does not include it.
  *
  * The command line uses the same table: `ringus merge a.pdf b.pdf`.
  */

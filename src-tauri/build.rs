@@ -27,5 +27,12 @@ fn main() {
         "set_busy",
         "take_handoff",
     ]);
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(commands)).unwrap();
+    // Windows: a debug build of MuPDF uses the dynamic C++ runtime, and the linker does not accept the two of them.
+    // The release has the static one, so that the user installs nothing.
+    let release = std::env::var("PROFILE").is_ok_and(|profile| profile == "release");
+    let windows = tauri_build::WindowsAttributes::new().static_vc_runtime(release);
+    let attributes = tauri_build::Attributes::new()
+        .app_manifest(commands)
+        .windows_attributes(windows);
+    tauri_build::try_build(attributes).unwrap();
 }

@@ -393,7 +393,8 @@ function resultScreen(current: Tool, outputs: string[], failures: Failure[], ope
     if (code === "cannot_write") {
       const folder = await backend.pickFolder();
       if (folder) void run(current, failed, folder);
-    } else if (code === "damaged_file" && repair && repair !== current) await setFiles(failed, repair);
+    } else if (code === "missing_program") await setFiles(failed, undefined);
+    else if (code === "damaged_file" && repair && repair !== current) await setFiles(failed, repair);
     else if (["damaged_file", "unsupported_file", "file_too_large"].includes(code)) await setFiles([], current);
     else if (opening || code === "invalid_option" || code === "cancelled") await setFiles(failed, current);
     else void run(current, failed);

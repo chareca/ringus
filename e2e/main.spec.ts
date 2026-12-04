@@ -333,3 +333,13 @@ test("the mini window: a drop after a result does not add the old files", async 
   await drag(page, "drop", "b.pdf");
   await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
 });
+
+test("markitdown is not included: the files stay for another tool", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "sinprograma.docx");
+  await page.locator(".drop .cta").click();
+  await page.locator("form .cta").click();
+  await page.getByRole("button", { name: "Elegir otra herramienta" }).click();
+  await expect(page.locator(".drop")).toContainText("sinprograma");
+  await axe();
+});
