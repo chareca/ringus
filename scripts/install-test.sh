@@ -25,4 +25,16 @@ if run --without other; then exit 1; fi
 echo changed >> "$tmp/release/markitdown-linux-x64.tar.gz"
 if run --all 2> /dev/null; then exit 1; fi
 test ! -e "$program"
+
+# If the last move fails, the old app comes back.
+echo old > "$tmp/my home/.local/lib/Ringus/old"
+printf '#!/bin/sh\ncase "$*" in *app/bin/ringus*) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "$tmp/fake/mv"
+chmod +x "$tmp/fake/mv"
+if run --without markitdown; then exit 1; fi
+test -f "$tmp/my home/.local/lib/Ringus/old"
+test -f "$tmp/my home/.local/bin/ringus"
+rm "$tmp/fake/mv"
+run --without markitdown
+test ! -e "$tmp/my home/.local/lib/Ringus/old"
+test -z "$(find "$tmp/my home" -name '.ringus.*')"
 echo "install.sh: correct"

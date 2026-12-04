@@ -38,6 +38,11 @@ curl -fsSL https://github.com/chareca/ringus/releases/latest/download/install.sh
 
 `--all` (Windows: `-All`) installs all the components.
 
+The app has no Apple or Windows signature yet. If the system blocks it the first time:
+
+- **macOS**: after the message, open System Settings > Privacy & Security and click **Open Anyway** ([Apple help](https://support.apple.com/en-us/102445)).
+- **Windows**: in the message "Windows protected your PC", click **More info**, then **Run anyway** ([Microsoft help](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)).
+
 ## Command line
 
 Each tool is also a command:

@@ -11,8 +11,9 @@ if (-not $All -and -not $Without -and [Environment]::UserInteractive -and -not [
 }
 
 if (Get-Process ringus -ErrorAction SilentlyContinue) { throw 'Close Ringus first.' }
-$tmp = (New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
 $app = Join-Path $env:LOCALAPPDATA 'Programs\Ringus'
+# On the same disk as the app, so that the last step is only a move. The name is short, because Windows limits the paths.
+$tmp = (New-Item -ItemType Directory (Join-Path $env:LOCALAPPDATA "Programs\$([IO.Path]::GetRandomFileName())")).FullName
 
 function Get-Part($name) {
     if ($From) { Copy-Item (Join-Path $From $name) $tmp }
@@ -28,17 +29,22 @@ try {
         $sum = (Get-FileHash "$tmp\$part" -Algorithm SHA256).Hash.ToLower()
         if ((Get-Content "$tmp\SHA256SUMS") -notcontains "$sum  $part") { throw "The SHA-256 of $part is not correct." }
     }
-    if (Test-Path $app) { Remove-Item -Recurse -Force $app }
-    New-Item -ItemType Directory "$app\bin" | Out-Null
+    New-Item -ItemType Directory "$tmp\app\bin" | Out-Null
     foreach ($part in $parts) {
         # The tar program of Windows. Git has a different one, which does not accept these paths.
-        & "$env:SystemRoot\System32\tar.exe" -xzf "$tmp\$part" -C $app
+        & "$env:SystemRoot\System32\tar.exe" -xzf "$tmp\$part" -C "$tmp\app"
         if ($LASTEXITCODE) { throw "Cannot extract $part." }
     }
-} finally { Remove-Item -Recurse -Force $tmp }
+    # ringus.exe has windows. ringus-cli.exe is for the terminal.
+    Set-Content "$tmp\app\bin\ringus.cmd" '@"%~dp0..\ringus-cli.exe" %*'
+    if (Test-Path $app) { Move-Item $app "$tmp\old" }
+    Move-Item "$tmp\app" $app
+} finally {
+    # If the new app is not there, restore the old one.
+    if ((Test-Path "$tmp\old") -and -not (Test-Path $app)) { Move-Item "$tmp\old" $app }
+    Remove-Item -Recurse -Force $tmp
+}
 
-# ringus.exe has windows. ringus-cli.exe is for the terminal.
-Set-Content "$app\bin\ringus.cmd" '@"%~dp0..\ringus-cli.exe" %*'
 # Read and write the registry value: [Environment] replaces the variables (%NAME%) in the other folders of the PATH.
 $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
 $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')

@@ -27,6 +27,10 @@ unpack() { # Make sure that the SHA-256 of $1 is correct. Then extract it to $2.
   tar -xzf "$tmp/$1" -C "$2"
 }
 
+finish() { # If the installation is not complete, restore the old app.
+  if [ ! -e "$tmp/old" ] || { rm -rf "$target" && mv "$tmp/old" "$target"; }; then rm -rf "$tmp"; fi
+}
+
 main() {
   markitdown=ask from=
   while [ $# -gt 0 ]; do
@@ -39,8 +43,8 @@ main() {
     shift
   done
   case "$(uname -sm)" in
-    "Darwin arm64") system=macos-arm64 ;;
-    "Linux x86_64") system=linux-x64 ;;
+    "Darwin arm64") system=macos-arm64 target=$HOME/Applications/Ringus.app ;;
+    "Linux x86_64") system=linux-x64 target=$HOME/.local/lib/Ringus ;;
     *) echo "There is no Ringus for this system." >&2; exit 1 ;;
   esac
   # stdin can be this script, so read the answer from the terminal.
@@ -50,34 +54,35 @@ main() {
     case "$answer" in [nN]*) markitdown=no ;; esac
   fi
 
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
+  bin=$HOME/.local/bin
+  mkdir -p "$bin" "${target%/*}"
+  # On the same disk as the app, so that the last step is only a move.
+  tmp=$(mktemp -d "${target%/*}/.ringus.XXXXXX")
+  trap finish EXIT
+  trap 'exit 1' HUP INT TERM
   get SHA256SUMS
   unpack "ringus-$system.tar.gz" "$tmp/app"
-  if [ $system = macos-arm64 ]; then resources=$tmp/app/Ringus.app/Contents/Resources; else resources=$tmp/app/lib/Ringus; fi
+  if [ $system = macos-arm64 ]; then new=$tmp/app/Ringus.app resources=$new/Contents/Resources; else new=$tmp/app/lib/Ringus resources=$new; fi
   [ $markitdown = no ] || unpack "markitdown-$system.tar.gz" "$resources"
 
-  bin=$HOME/.local/bin
-  mkdir -p "$bin"
-  rm -f "$bin/ringus"
   if [ $system = macos-arm64 ]; then
-    app=$HOME/Applications/Ringus.app
     # The signature contains a list of the files.
-    codesign --force --sign - "$tmp/app/Ringus.app"
-    mkdir -p "$HOME/Applications"
-    rm -rf "$app"
-    mv "$tmp/app/Ringus.app" "$app"
+    codesign --force --sign - "$new"
     # Not a symbolic link: the app finds markitdown from its own path.
-    printf '#!/bin/sh\nexec "%s/Contents/MacOS/ringus" "$@"\n' "$app" > "$bin/ringus"
-    chmod 755 "$bin/ringus"
+    mkdir "$tmp/app/bin"
+    printf '#!/bin/sh\nexec "%s/Contents/MacOS/ringus" "$@"\n' "$target" > "$tmp/app/bin/ringus"
+    chmod 755 "$tmp/app/bin/ringus"
   else
-    rm -rf "$HOME/.local/lib/Ringus"
-    cp -R "$tmp/app/." "$HOME/.local/"
-    sed -i.old "s|^Exec=ringus|Exec=\"$bin/ringus\"|" "$HOME/.local/share/applications/Ringus.desktop"
-    rm "$HOME/.local/share/applications/Ringus.desktop.old"
-    if ldd "$bin/ringus" 2> /dev/null | grep "not found"; then
-      echo "Install the missing libraries. Example for Debian and Ubuntu: sudo apt install libwebkit2gtk-4.1-0"
-    fi
+    sed -i.old "s|^Exec=ringus|Exec=\"$bin/ringus\"|" "$tmp/app/share/applications/Ringus.desktop"
+    rm "$tmp/app/share/applications/Ringus.desktop.old"
+    cp -R "$tmp/app/share" "$HOME/.local/"
+  fi
+  if [ -e "$target" ]; then mv "$target" "$tmp/old"; fi
+  mv "$new" "$target"
+  mv -f "$tmp/app/bin/"* "$bin/"
+  if [ -e "$tmp/old" ]; then mv "$tmp/old" "$tmp/replaced"; fi
+  if [ $system = linux-x64 ] && ldd "$bin/ringus" 2> /dev/null | grep "not found"; then
+    echo "Install the missing libraries. Example for Debian and Ubuntu: sudo apt install libwebkit2gtk-4.1-0"
   fi
   echo "Ringus is installed. Command: $bin/ringus"
   case ":$PATH:" in *":$bin:"*) ;; *) echo "To use the command \"ringus\", add $bin to your PATH." ;; esac

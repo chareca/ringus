@@ -43,7 +43,8 @@ jobs:
 
       - name: Test the install script with the new files
         run: |
-          printf 'name,age\nAna,30\n' > "$RUNNER_TEMP/test.csv"
+          # A text file can start with "PK", as a ZIP file does.
+          printf 'PK,age\nAna,30\n' > "$RUNNER_TEMP/test.csv"
           if [ "$RUNNER_OS" = Windows ]; then
             powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -All -From out
             ringus="$LOCALAPPDATA/Programs/Ringus/bin/ringus.cmd"

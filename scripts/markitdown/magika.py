@@ -12,7 +12,7 @@ def find_type(stream):
     head = stream.read(8192)
     if b"%PDF-" in head[:1024]:
         return "pdf"
-    if head.startswith(b"PK"):
+    if head.startswith(b"PK\x03\x04"):
         names = ZipFile(stream).namelist()
         folders = {"word": "docx", "xl": "xlsx", "ppt": "pptx"}
         return next((folders[top] for name in names if (top := name.split("/")[0]) in folders), "epub")

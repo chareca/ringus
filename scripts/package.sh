@@ -17,7 +17,8 @@ scripts/markitdown/build.sh
 python3 scripts/third-party.py
 node node_modules/vite/bin/vite.js build
 tauri build --no-bundle -- --locked
-rm -rf out
+# The bundle folder can contain the files of an earlier version.
+rm -rf out "$target/bundle"
 mkdir out
 
 case "$(uname -s)" in
