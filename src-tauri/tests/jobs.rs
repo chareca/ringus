@@ -1,5 +1,7 @@
 //! These tests start the real binary as the worker. They make their own files.
 
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -7,7 +9,6 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 use mupdf::{Colorspace, ImageFormat, Pixmap, pdf::PdfDocument};
