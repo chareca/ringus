@@ -6,7 +6,6 @@ fn main() {
     for program in [
         "../.tools/resources/markitdown/markitdown",
         "../.tools/resources/markitdown/markitdown.exe",
-        "../.tools/markitdown-app/bin/markitdown",
     ] {
         println!("cargo::rerun-if-changed={program}");
         if Path::new(program).exists() {

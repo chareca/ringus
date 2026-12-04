@@ -38,8 +38,6 @@ jobs:
       - name: Rust test with the real markitdown
         if: runner.os != 'Windows'
         run: |
-          mkdir -p .tools/markitdown-app
-          cp -R .tools/resources/markitdown .tools/markitdown-app/bin
           cd src-tauri
           cargo test --locked --test jobs markdown
 

@@ -1113,3 +1113,291 @@ trailer <</Root 1 0 R>>\n",
         ]
     );
 }
+
+/// Page 1 and page 3 are public. Everything of page 2 contains "hidden". All pages use the same resources.
+fn shared(folder: &Path, name: &str, inherited: bool) -> String {
+    let stream = |start: &str, data: &str| {
+        format!(
+            "<<{start}/Length {}>> stream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let photo = |data: &str| {
+        let start =
+            "/Type/XObject/Subtype/Image/Width 8/Height 4/BitsPerComponent 8/ColorSpace/DeviceGray";
+        stream(start, &format!("{data:-<32}"))
+    };
+    let form = |start: &str, data: &str| {
+        stream(
+            &format!("/Type/XObject/Subtype/Form/BBox[0 0 200 200]{start}"),
+            data,
+        )
+    };
+    let page = |n: usize| {
+        format!(
+            "/OC /L{n} BDC /G{n} gs BT /F{n} 12 Tf 5 150 Td (page {n}) Tj ET EMC
+q 50 0 0 50 10 10 cm /I{n} Do Q /Pattern cs /P{n} scn 100 100 50 50 re f /X{n} Do /Y{n} Do /Span /M{n} BDC EMC"
+        )
+    };
+    let resources = "20 0 R";
+    let (parent, own) = if inherited {
+        (format!("/Resources {resources}"), String::new())
+    } else {
+        (String::new(), format!("/Resources {resources}"))
+    };
+    let names = |group: &str, first: usize| {
+        (1..4)
+            .map(|n| format!("/{group}{n} {} 0 R", first + n))
+            .collect::<String>()
+    };
+    let mut objects = vec![
+        (1, "<</Type/Catalog/Pages 2 0 R/Threads[70 0 R]/Metadata 72 0 R/PieceInfo<</App<</Private(hidden piece)>>>>/Dests<</hidden-old[4 0 R/Fit]/one[3 0 R/Fit]>>/Names<</Dests 73 0 R/IDS<</Names[(hidden-id)74 0 R]>>>>/AcroForm<</Fields[75 0 R]/DR 20 0 R>>/PageLabels<</Nums[0<</P(a-)>>1<</P(hidden-)>>]>>/OCProperties<</OCGs[51 0 R 52 0 R 53 0 R]/D<</Order[51 0 R 52 0 R 53 0 R]>>>>>>".to_owned()),
+        (2, format!("<</Type/Pages/Kids[3 0 R 6 0 R 5 0 R]/Count 3/MediaBox[0 0 200 200]{parent}>>")),
+        (6, format!("<</Type/Pages/Parent 2 0 R/Kids[4 0 R]/Count 1{parent}>>")),
+        (20, format!(
+            "<</XObject<<{}{}{}/Both 80 0 R>>/Font<<{}>>/Pattern<<{}>>/ExtGState<<{}>>/Properties<<{}{}>>/ColorSpace<</DefaultGray 81 0 R>>>>",
+            names("I", 20), names("X", 23), names("Y", 26), names("F", 30), names("P", 33), names("G", 36), names("L", 50), names("M", 53)
+        )),
+        (70, "<</F 71 0 R/I<</Title(hidden thread)>>>>".into()),
+        (71, "<</T 70 0 R/P 4 0 R/N 71 0 R/V 71 0 R/R[0 0 9 9]>>".into()),
+        (72, stream("/Type/Metadata/Subtype/XML", "<xmp:Thumbnails>hidden thumbnail</xmp:Thumbnails>")),
+        (73, "<</Kids[<</Limits[(a)(hidden-name)]/Names[(a)[3 0 R/Fit](hidden-name)<</D[4 0 R/Fit]>>]>>]>>".into()),
+        (74, stream("", "hidden capture")),
+        (75, "<</FT/Tx/T(hidden field)/Subtype/Widget/Rect[0 0 9 9]/P 4 0 R>>".into()),
+        (80, form("", "% both")),
+        (81, "[/CalGray<</WhitePoint[1 1 1]/Gamma 2.2>>]".into()),
+    ];
+    for n in 1..4 {
+        let word = if n == 2 { "hidden" } else { "public" };
+        let beads = if n == 1 {
+            "/B[71 0 R]/Thumb 82 0 R/PieceInfo<</App<</Private(hidden page 2)>>>>"
+        } else {
+            ""
+        };
+        objects.extend([
+            (n + 2, format!("<</Type/Page/Parent {} 0 R/Contents {} 0 R{own}{beads}>>", if n == 2 { 6 } else { 2 }, n + 6)),
+            (n + 6, stream("", &page(n))),
+            (n + 20, photo(&format!("{word} image"))),
+            // This form has no resources, so it uses the resources of the page.
+            (n + 23, form("", &format!("% {word} form\n/Both Do BT /F{n} 9 Tf 60 60 Td (x) Tj ET"))),
+            // This form has the resources of all the pages.
+            (n + 26, form("/Resources 20 0 R", &format!("% {word} second form\nq 9 0 0 9 0 0 cm /I{n} Do Q"))),
+            (n + 30, format!("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Comment({word} font)>>")),
+            (n + 33, stream("/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9/Resources 20 0 R", &format!("% {word} pattern\n0 0 5 5 re f"))),
+            (n + 36, format!("<</ca 0.5/SMask<</S/Luminosity/G {} 0 R>>>>", n + 39)),
+            (n + 39, form("/Group<</S/Transparency/CS/DeviceGray>>/Resources 20 0 R", &format!("% {word} mask\n1 g 0 0 200 200 re f"))),
+            (n + 50, format!("<</Type/OCG/Name({word} layer)>>")),
+            (n + 53, format!("<</ActualText({word} text)>>")),
+        ]);
+    }
+    objects.push((82, photo("thumbnail")));
+    let objects: String = objects
+        .iter()
+        .map(|(n, text)| format!("{n} 0 obj {text} endobj\n"))
+        .collect();
+    write(
+        folder,
+        name,
+        format!("%PDF-1.7\n{objects}trailer <</Root 1 0 R>>\n"),
+    )
+}
+
+fn picture(path: &str, page: i32) -> Vec<u8> {
+    let page = PdfDocument::open(path).unwrap().load_page(page).unwrap();
+    let size = mupdf::Matrix::new_scale(2.0, 2.0);
+    let picture = page
+        .to_pixmap(&size, &Colorspace::device_rgb(), false, true)
+        .unwrap();
+    picture.samples().to_vec()
+}
+
+#[test]
+fn nothing_of_a_removed_page_stays() {
+    let dir = folder("shared");
+    for inherited in [true, false] {
+        let input = shared(&dir, "x.pdf", inherited);
+        assert!(content(&input).matches("hidden").count() > 15);
+        let expected = [picture(&input, 0), picture(&input, 2)];
+        assert!(expected[0].iter().any(|value| *value != 255) && expected[0] != expected[1]);
+        for (tool, options) in [
+            ("remove", &[("pages", "2")][..]),
+            ("extract", &[("pages", "1,3")]),
+            ("organize", &[("pages", "1,3")]),
+            ("split", &[("mode", "ranges"), ("pages", "1,3")]),
+        ] {
+            let files = run(&dir, tool, &[&input], options).unwrap();
+            for file in &files {
+                let content = content(file);
+                let found: Vec<_> = content
+                    .lines()
+                    .filter(|line| line.contains("hidden"))
+                    .collect();
+                assert!(found.is_empty(), "{tool}: {found:#?}");
+                assert!(content.contains("DefaultGray"));
+            }
+            let result = [
+                picture(&files[0], 0),
+                picture(files.last().unwrap(), if tool == "split" { 0 } else { 1 }),
+            ];
+            assert!(result == expected, "{tool}");
+            assert_eq!(texts(&files[0])[0].lines().next(), Some("page 1"));
+        }
+    }
+}
+
+/// A group that is not the group of the input cannot read the result.
+#[cfg(unix)]
+#[test]
+fn a_different_group_cannot_read_the_result() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = folder("group");
+    let input = pdf(&dir, "x.pdf", &["x"]);
+    let groups = Command::new("id").arg("-G").output().unwrap();
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    let own = fs::metadata(&input).unwrap().gid().to_string();
+    let Some(other) = groups.split_whitespace().find(|group| **group != own) else {
+        panic!("this user has only one group");
+    };
+    assert!(
+        Command::new("chgrp")
+            .args([other, &input])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o666)).unwrap();
+    let file = run(&dir, "rotate", &[&input], &[]).unwrap().remove(0);
+    // The usual umask is 022.
+    assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o604);
+}
+
+#[test]
+fn the_log_shows_a_failure_of_a_preview() {
+    let dir = folder("preview log");
+    let jobs = jobs(&dir);
+    let damaged = write(&dir, "private.pdf", "%PDF-1.7\nnothing");
+    assert!(jobs.preview(damaged.clone(), 1, None).is_err());
+    assert!(jobs.page_count(damaged, None).is_err());
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(log.contains(r#""tool":"preview""#) && log.contains(r#""tool":"page_count""#));
+    assert!(log.contains(r#""cause":""#) && !log.contains("private"));
+    let locked = run(
+        &dir,
+        "protect",
+        &[&pdf(&dir, "x.pdf", &["x"])],
+        &[("new_password", "1")],
+    )
+    .unwrap();
+    assert!(jobs.page_count(locked[0].clone(), None).is_err());
+    assert!(
+        !fs::read_to_string(dir.join("logs/jobs.log"))
+            .unwrap()
+            .contains("password_required")
+    );
+}
+
+/// The time limit depends on the size of the document. The program of this test needs 3 seconds.
+#[cfg(unix)]
+#[test]
+fn a_large_document_gets_more_time() {
+    let dir = folder("time");
+    let script = |name: &str, content: String| {
+        let path = write(&dir, name, format!("#!/bin/sh\n{content}\n"));
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        path
+    };
+    let program = script("markitdown", "sleep 3; echo text".into());
+    let worker = script(
+        "worker",
+        format!("RINGUS_MARKITDOWN='{program}' exec '{APP}' \"$@\""),
+    );
+    let mut jobs = Jobs::new(worker.into());
+    jobs.log_dir = dir.join("logs");
+    jobs.max_silence = Duration::from_secs(1);
+    let small = write(&dir, "small.html", "<html>");
+    let large = write(
+        &dir,
+        "large.html",
+        format!("<html>{}", " ".repeat(1_000_000)),
+    );
+    assert_eq!(
+        jobs.run(job("to_markdown", &[&small], &[]), |_| {}),
+        Err(ErrorCode::Internal)
+    );
+    assert!(jobs.run(job("to_markdown", &[&large], &[]), |_| {}).is_ok());
+}
+
+/// Another program with the name markitdown is in PATH. The app must not start it.
+#[cfg(unix)]
+#[test]
+fn only_the_included_markitdown_runs() {
+    let dir = folder("path");
+    let page = write(&dir, "page.html", "<html>");
+    for place in ["bin", ".local/bin"] {
+        fs::create_dir_all(dir.join(place)).unwrap();
+        let program = write(&dir.join(place), "markitdown", "#!/bin/sh\necho old\n");
+        fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let output = Command::new(APP)
+        .args(["to_markdown", &page, "--json"])
+        .env("HOME", &dir)
+        .env("XDG_DATA_HOME", &dir)
+        .env("PATH", dir.join("bin"))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("missing_program")
+    );
+}
+
+/// MuPDF repairs a file when it reads the first damaged object. During the save, the repair deletes all the changes.
+#[test]
+fn a_damaged_object_does_not_bring_the_removed_pages_back() {
+    let dir = folder("late repair");
+    let input = pdf(&dir, "x.pdf", &["uno", "dos", "tres"]);
+    let correct = run(&dir, "repair", &[&input], &[]).unwrap().remove(0);
+    let mut bytes = fs::read(&correct).unwrap();
+    let find = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).position(|part| part == text);
+    let table = find(&bytes, b"\nxref\n").unwrap() + 6;
+    let table = table + find(&bytes[table..], b"\n").unwrap() + 1;
+    // Each line of the table has 20 bytes. Select the content of page 2 and change its position.
+    let intact = PdfDocument::open(&correct).unwrap();
+    let content = intact
+        .find_page(1)
+        .unwrap()
+        .get_dict("Contents")
+        .unwrap()
+        .unwrap();
+    let line = table + 20 * content.as_indirect().unwrap() as usize;
+    bytes[line..line + 10].copy_from_slice(b"0000000003");
+    let damaged = write(&dir, "damaged.pdf", bytes);
+
+    assert_eq!(
+        texts(&run(&dir, "extract", &[&damaged], &[("pages", "1")]).unwrap()[0]),
+        ["uno"]
+    );
+    assert_eq!(
+        texts(&run(&dir, "remove", &[&damaged], &[("pages", "2")]).unwrap()[0]),
+        ["uno", "tres"]
+    );
+    assert_eq!(
+        run(&dir, "split", &[&damaged], &[])
+            .unwrap()
+            .iter()
+            .map(|file| texts(file).len())
+            .sum::<usize>(),
+        3
+    );
+    let rotated = run(&dir, "rotate", &[&damaged], &[("angle", "180")]).unwrap();
+    assert!(pages(&rotated[0]).iter().all(|page| page.1 == 270));
+    assert_eq!(
+        texts(&run(&dir, "merge", &[&damaged, &damaged], &[]).unwrap()[0]).len(),
+        6
+    );
+}

@@ -10,10 +10,9 @@ use ringus::{
     cli,
     jobs::Jobs,
     tools::{self, ErrorCode, Inspection, Job, Progress, TOOLS, Tool},
-    windows::Windows,
+    windows::{Handoff, Windows},
     worker,
 };
-use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, Rect, RunEvent, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -27,12 +26,6 @@ use tauri::{
 compile_error!(
     "A release build needs `--features custom-protocol`. Without it, the app loads devUrl."
 );
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Handoff {
-    tool: Option<String>,
-    paths: Vec<String>,
-}
 
 type Waiting = Mutex<Option<Handoff>>;
 
@@ -253,7 +246,7 @@ fn show_main(app: &AppHandle) -> tauri::Result<()> {
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("Ringus")
-                    .inner_size(1000.0, 760.0)
+                    .inner_size(1100.0, 720.0)
                     .min_inner_size(360.0, 480.0)
                     .background_color(BACKGROUND);
             // No title bar: the three buttons are above the content, in the row of the search (style.css).
@@ -338,7 +331,11 @@ async fn open_main(app: AppHandle, handoff: Handoff) -> Result<(), ErrorCode> {
     {
         return Err(ErrorCode::InvalidOption);
     }
-    *app.state::<Waiting>().lock().unwrap() = Some(handoff);
+    {
+        let waiting = app.state::<Waiting>();
+        let mut waiting = waiting.lock().unwrap();
+        *waiting = Some(Handoff::join(waiting.take(), handoff));
+    }
     show_main(&app)
         .and_then(|()| app.emit_to("main", "handoff", ()))
         .map_err(|_| ErrorCode::Internal)

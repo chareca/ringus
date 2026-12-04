@@ -8,10 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
-    sync::{
-        Mutex,
-        mpsc::{RecvTimeoutError, Sender, channel},
-    },
+    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -25,11 +22,12 @@ use mupdf::{
 use serde_json::{Value, json};
 
 use crate::{
+    clean::clean,
     jobs::{Reply, Request},
     tools::{self, ErrorCode, Failure, Job, Kind, Page, Progress, parse_pages},
 };
 
-type Result<T> = std::result::Result<T, Failure>;
+pub type Result<T> = std::result::Result<T, Failure>;
 
 const A4: (f32, f32) = (595.0, 842.0);
 /// Stops a page with a very large size before it uses all the memory.
@@ -86,7 +84,7 @@ fn stop_with_app() {
     std::process::exit(1);
 }
 
-/// Microsoft markitdown: first in the resources of the app, then in PATH.
+/// Microsoft markitdown, from the resources of the app. An old one from PATH can have security errors.
 fn markitdown() -> Option<PathBuf> {
     // Only for the tests. A release build does not have it.
     #[cfg(debug_assertions)]
@@ -100,34 +98,14 @@ fn markitdown() -> Option<PathBuf> {
     } else {
         "../lib/Ringus/markitdown"
     };
-    let mut folders = vec![env::current_exe().ok()?.parent()?.join(resources)];
-    folders.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-    // An app that starts from the Finder does not get the PATH of the terminal.
-    if cfg!(unix) {
-        folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-        folders.extend(env::home_dir().map(|home| home.join(".local/bin")));
-    }
-    let name = format!("markitdown{}", env::consts::EXE_SUFFIX);
-    folders
-        .into_iter()
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(&name))
-        .find(|file| file.is_file())
+    let program = env::current_exe().ok()?.parent()?.join(resources);
+    Some(program.join(format!("markitdown{}", env::consts::EXE_SUFFIX)))
+        .filter(|file| file.is_file())
 }
 
-/// Some MuPDF calls are long and give no progress. This asks the app for 10 more seconds for each page.
-/// A worker that does not end still stops after that time. The report ends when the caller drops the result.
-fn report_work(pages: usize) -> Sender<()> {
-    let (working, stopped) = channel();
-    thread::spawn(move || {
-        for _ in 0..pages / 6 {
-            if stopped.recv_timeout(Duration::from_secs(60)) != Err(RecvTimeoutError::Timeout) {
-                break;
-            }
-            send(&Reply::Working);
-        }
-    });
-    working
+/// Some steps are long and give no progress. This asks the app for 10 more seconds for each page of the input.
+fn ask_more_time(pages: usize) {
+    send(&Reply::MoreTime(10 * pages as u64));
 }
 
 fn answer(request: Request) -> Result<Value> {
@@ -218,6 +196,19 @@ fn open(path: &str, password: Option<&str>) -> Result<(PdfDocument, bool)> {
     Ok((pdf, locked))
 }
 
+/// Opens a document to change it. MuPDF repairs a file when it reads the first damaged object, and the repair
+/// deletes all the changes. So this reads all the objects before the first change.
+fn open_to_change(path: &str, password: Option<&str>) -> Result<(PdfDocument, bool)> {
+    let (pdf, locked) = open(path, password)?;
+    for number in 1..pdf.count_objects()? as i32 {
+        let _ = pdf.new_indirect(number, 0)?.resolve();
+    }
+    if count(&pdf)? == 0 {
+        return Err(Failure::new(ErrorCode::DamagedFile, "no pages"));
+    }
+    Ok((pdf, locked))
+}
+
 fn count(pdf: &Document) -> Result<usize> {
     Ok(pdf.page_count()?.max(0) as usize)
 }
@@ -277,6 +268,7 @@ fn select(pdf: &mut PdfDocument, pages: &[Page]) -> Result<()> {
                 .map_or(Ok(0), |angle| angle.as_int())?,
         );
     }
+    let mut result = Vec::new();
     for (position, page) in pages.iter().enumerate() {
         let index = page.number - 1;
         let mut object = all[index].clone();
@@ -287,10 +279,13 @@ fn select(pdf: &mut PdfDocument, pages: &[Page]) -> Result<()> {
         let angle = (angles[index] + page.rotation).rem_euclid(360);
         object.dict_put("Rotate", PdfObject::new_int(angle)?)?;
         pdf.insert_page((total + position) as i32, &object)?;
+        result.push(object);
         kept.insert(all[index].as_indirect()?);
         kept.extend(notes(&all[index])?);
     }
     pdf.delete_pages(0..total)?;
+    // The labels belong to positions, not to pages.
+    pdf.catalog()?.dict_delete("PageLabels")?;
     if moved.len() == total {
         return Ok(());
     }
@@ -303,15 +298,19 @@ fn select(pdf: &mut PdfDocument, pages: &[Page]) -> Result<()> {
             }
         }
     }
-    let mut catalog = pdf.catalog()?;
-    catalog.dict_delete("StructTreeRoot")?;
-    if let Some(mut form) = catalog.get_dict("AcroForm")? {
+    if let Some(mut form) = pdf.catalog()?.get_dict("AcroForm")? {
         form.dict_delete("XFA")?;
         if let Some(mut fields) = form.get_dict("Fields")? {
             remove_empty(pdf, &mut fields)?;
         }
     }
-    set_outlines(pdf, &move_outlines(outlines, &moved))
+    set_outlines(pdf, &move_outlines(outlines, &moved))?;
+    let mut removed = HashSet::new();
+    for page in &all {
+        removed.insert(page.as_indirect()?);
+    }
+    removed.retain(|page| !kept.contains(page));
+    clean(pdf, &result, &removed)
 }
 
 /// The object numbers of the links, comments and fields of a page.
@@ -337,12 +336,18 @@ fn remove_empty(pdf: &mut PdfDocument, fields: &mut PdfObject) -> Result<()> {
         let field = fields
             .get_array(index)?
             .filter(|field| field.is_dict().unwrap_or(false));
-        let mut empty = field.is_none();
+        // A field can have a removed page and not be in the list of that page.
+        let mut empty = match &field {
+            Some(field) => field
+                .get_dict("P")?
+                .is_some_and(|page| !page.is_dict().unwrap_or(false)),
+            None => true,
+        };
         if let Some(field) = field
             && let Some(mut kids) = field.get_dict("Kids")?
         {
             remove_empty(pdf, &mut kids)?;
-            empty = kids.len()? == 0;
+            empty |= kids.len()? == 0;
             if empty && field.is_indirect()? {
                 pdf.delete_object(field.as_indirect()?)?;
             }
@@ -790,9 +795,10 @@ impl Run<'_> {
                 .set_owner_password(password)
                 .set_user_password(password);
         }
+        let pages = count(pdf)?;
         pdf.save_with_options(path, options)?;
         let (result, locked) = open(path, password)?;
-        if count(&result)? != count(pdf)? || locked != password.is_some() {
+        if count(&result)? != pages || locked != password.is_some() {
             return Err(Failure::new(ErrorCode::Internal, "check of the result"));
         }
         Ok(())
@@ -803,7 +809,7 @@ impl Run<'_> {
         match job.tool.as_str() {
             "merge" => self.merge()?,
             "image_to_pdf" => {
-                let _working = report_work(job.inputs.len());
+                ask_more_time(job.inputs.len());
                 let target = self.create(&job.inputs[0], None, "pdf")?;
                 let margin = match job.option("margin") {
                     "small" => 20.0,
@@ -844,14 +850,14 @@ impl Run<'_> {
             self.step(index, 0.0);
             let (mut pdf, locked) = if tools::kind(Path::new(input)) == Kind::Image {
                 write_images(std::slice::from_ref(input), &images, true, 0.0, |_| {})?;
-                open(&images, None)?
+                open_to_change(&images, None)?
             } else {
-                open(input, self.job.password.as_deref())?
+                open_to_change(input, self.job.password.as_deref())?
             };
             protected |= locked;
             outlines.extend(append(&mut result, &mut pdf)?);
         }
-        let _working = report_work(count(&result)?);
+        ask_more_time(count(&result)?);
         set_outlines(&mut result, &outlines)?;
         let target = self.create(&self.job.inputs[0], None, "pdf")?;
         let password = self.job.password.as_deref().filter(|_| protected);
@@ -866,11 +872,13 @@ impl Run<'_> {
     fn one(&mut self, index: usize, input: &str) -> Result<()> {
         let job = self.job;
         if tools::kind(Path::new(input)) == Kind::Document {
+            // There are no pages before the conversion. 100 KB of an Office file are as slow as a page, or faster.
+            ask_more_time(fs::metadata(input)?.len() as usize / 100_000);
             return self.markdown(input);
         }
         let need = tools::find(&job.tool).and_then(|tool| tool.locked);
         let (mut pdf, locked) =
-            open(input, job.password.as_deref()).map_err(|error| match error.code {
+            open_to_change(input, job.password.as_deref()).map_err(|error| match error.code {
                 ErrorCode::PasswordRequired if need == Some(false) => {
                     ErrorCode::UnsupportedFile.into()
                 }
@@ -880,7 +888,7 @@ impl Run<'_> {
             return Err(ErrorCode::UnsupportedFile.into());
         }
         let total = count(&pdf)?;
-        let _working = report_work(total);
+        ask_more_time(total);
         let mut encryption = Encryption::Keep;
         let mut password = job.password.as_deref().filter(|_| locked);
         let pages = job.option("pages");
@@ -908,7 +916,7 @@ impl Run<'_> {
                 for (part, pages) in parts.iter().enumerate() {
                     self.step(index, part as f32 / total as f32);
                     if part > 0 {
-                        pdf = open(input, job.password.as_deref())?.0;
+                        pdf = open_to_change(input, job.password.as_deref())?.0;
                     }
                     select(&mut pdf, pages)?;
                     let number = (job.tool == "split").then_some(part + 1);
@@ -947,7 +955,8 @@ impl Run<'_> {
         let target = self.create(input, None, "pdf")?;
         self.save(&pdf, &target, encryption, password)?;
         if job.tool == "compress" && fs::metadata(&target)?.len() >= fs::metadata(input)?.len() {
-            fs::copy(input, &target)?;
+            // fs::copy also copies the permissions.
+            io::copy(&mut fs::File::open(input)?, &mut fs::File::create(&target)?)?;
         }
         Ok(())
     }
@@ -962,9 +971,8 @@ impl Run<'_> {
             .stdout(fs::File::create(&target)?)
             .stderr(Stdio::piped());
         command.env_clear().env("PYTHONUTF8", "1");
-        for name in ["PATH", "SystemRoot", "APPDATA"] {
-            command.envs(env::var_os(name).map(|value| (name, value)));
-        }
+        // Python on Windows does not start without it.
+        command.envs(env::var_os("SystemRoot").map(|value| ("SystemRoot", value)));
         let mut program = PROGRAM.lock().unwrap();
         let mut errors = program
             .insert(command.spawn().map_err(|error| {

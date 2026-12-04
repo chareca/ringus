@@ -50,8 +50,8 @@ pub enum Request {
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
     Progress(Progress),
-    /// A long step continues.
-    Working,
+    /// A long step starts: this number of seconds, plus the normal limit.
+    MoreTime(u64),
     Done(Value),
     Error(Failure),
 }
@@ -105,7 +105,9 @@ impl Jobs {
         if !pdfs.is_empty() {
             let paths = pdfs.iter().map(|file| file.path.clone()).collect();
             // After an error the files are not "locked". run() then gives the exact error.
-            let locked: Vec<bool> = self.ask(Request::Locked { paths }).unwrap_or_default();
+            let locked: Vec<bool> = self
+                .ask("inspect", Request::Locked { paths })
+                .unwrap_or_default();
             for (file, locked) in pdfs.iter_mut().zip(locked) {
                 file.locked = locked;
             }
@@ -119,7 +121,7 @@ impl Jobs {
     pub fn page_count(&self, path: String, password: Option<String>) -> Result<usize, ErrorCode> {
         tools::check_file(&path, &[Kind::Pdf])?;
         tools::check_password(password.as_deref())?;
-        self.ask(Request::PageCount { path, password })
+        self.ask("page_count", Request::PageCount { path, password })
     }
 
     pub fn preview(
@@ -132,11 +134,14 @@ impl Jobs {
         tools::check_password(password.as_deref())?;
         // A grid of pages asks for many previews together. A maximum of 4 workers run.
         let _turn = self.previews[page % 4].lock();
-        self.ask(Request::Preview {
-            path,
-            page,
-            password,
-        })
+        self.ask(
+            "preview",
+            Request::Preview {
+                path,
+                page,
+                password,
+            },
+        )
     }
 
     pub fn cancel(&self, id: &str) {
@@ -190,7 +195,7 @@ impl Jobs {
         job.validate()
             .map_err(|code| Failure::new(code, "input check"))?;
         #[cfg(unix)]
-        let mode = private_mode(&job.inputs);
+        let inputs = job.inputs.clone();
         let target = match &job.output_dir {
             Some(folder) => PathBuf::from(folder),
             None => Path::new(&job.inputs[0])
@@ -219,7 +224,7 @@ impl Jobs {
         for (index, name) in names.iter().enumerate() {
             let file = folder.0.join(index.to_string());
             #[cfg(unix)]
-            restrict(&file, mode);
+            restrict(&file, &inputs);
             match place(&file, &target, name) {
                 Ok(file) => files.push(file),
                 Err(error) => {
@@ -233,10 +238,20 @@ impl Jobs {
         Ok(files)
     }
 
-    fn ask<T: DeserializeOwned>(&self, request: Request) -> Result<T, ErrorCode> {
+    fn ask<T: DeserializeOwned>(&self, tool: &str, request: Request) -> Result<T, ErrorCode> {
+        let start = Instant::now();
         let (sender, replies) = channel();
         self.call(request, sender, replies, |_| {})
-            .map_err(|failure| failure.code)
+            .map_err(|failure: Failure| {
+                // The window then asks for the password, so this is not an error.
+                if !matches!(
+                    failure.code,
+                    ErrorCode::PasswordRequired | ErrorCode::WrongPassword
+                ) {
+                    self.log(Some(tool), Some(&failure), start.elapsed());
+                }
+                failure.code
+            })
     }
 
     fn call<T: DeserializeOwned>(
@@ -278,10 +293,13 @@ impl Jobs {
         // If this fails, the worker stopped. The thread above reports it.
         let _ = serde_json::to_writer(&mut stdin, &request);
         let _ = stdin.write_all(b"\n");
+        let mut limit = self.max_silence;
         let mut result = loop {
-            match replies.recv_timeout(self.max_silence) {
+            match replies.recv_timeout(limit) {
                 Ok(Reply::Progress(step)) => progress(step),
-                Ok(Reply::Working) => {}
+                Ok(Reply::MoreTime(seconds)) => {
+                    limit = self.max_silence + Duration::from_secs(seconds)
+                }
                 Ok(Reply::Done(value)) => {
                     break serde_json::from_value(value)
                         .map_err(|_| Failure::new(ErrorCode::Internal, "reply"));
@@ -339,18 +357,23 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// A result is not more public than its most private input.
+/// A result is not more public than its most private input. A different group gets no permissions.
 #[cfg(unix)]
-fn private_mode(inputs: &[String]) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = |path| fs::metadata(path).map_or(0o600, |file| file.permissions().mode());
-    inputs.iter().map(mode).fold(0o666, |all, mode| all & mode) | 0o600
-}
-
-#[cfg(unix)]
-fn restrict(file: &Path, mode: u32) {
+fn restrict(file: &Path, inputs: &[String]) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(result) = fs::metadata(file) else {
+        return;
+    };
+    let mut mode = result.mode() & 0o777; // The system applied the umask.
+    for input in inputs {
+        match fs::metadata(input) {
+            Ok(input) if input.gid() == result.gid() => mode &= input.mode() | 0o600,
+            Ok(input) => mode &= (input.mode() | 0o600) & 0o707,
+            Err(_) => mode = 0o600,
+        }
+    }
     // Some disks, such as a USB stick, have no permissions.
-    let _ = fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    let _ = fs::set_permissions(file, fs::Permissions::from_mode(mode));
 }
 
 /// The folder that Tauri also uses. The command line does not start Tauri.

@@ -145,8 +145,10 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
         output_dir: args.folder.clone(),
     };
     if let Some(option) = tool.options.iter().find(|option| option.kind == "password") {
-        job.options
-            .insert(option.id.into(), password(args, "New password: ")?);
+        job.options.insert(
+            option.id.into(),
+            new_password(|question| password(args, question), args.password_stdin)?,
+        );
     } else if args.password_stdin {
         job.password = Some(password(args, "")?);
     }
@@ -196,6 +198,33 @@ fn password(args: &Args, question: &str) -> Result<String, ErrorCode> {
     } else {
         Ok(line.into())
     }
+}
+
+/// An error in a hidden password locks the new file, so ask for it two times.
+fn new_password(
+    mut ask: impl FnMut(&str) -> Result<String, ErrorCode>,
+    once: bool,
+) -> Result<String, ErrorCode> {
+    loop {
+        let password = ask("New password: ")?;
+        if once || password == ask("Repeat the new password: ")? {
+            return Ok(password);
+        }
+        eprintln!("The passwords are different.");
+    }
+}
+
+#[test]
+fn a_new_password_needs_two_equal_answers() {
+    let mut answers = ["a", "b", "c", "c", "d"].into_iter();
+    assert_eq!(
+        new_password(|_| Ok(answers.next().unwrap().into()), false),
+        Ok("c".into())
+    );
+    assert_eq!(
+        new_password(|_| Ok(answers.next().unwrap().into()), true),
+        Ok("d".into())
+    );
 }
 
 /// The shell shows the text again also after Ctrl+C.
@@ -306,7 +335,7 @@ fn message(code: ErrorCode) -> &'static str {
         ErrorCode::FileTooLarge => "a file is too large.",
         ErrorCode::InvalidOption => "an option is not correct for this file.",
         ErrorCode::CannotWrite => "the app cannot write into the folder.",
-        ErrorCode::MissingProgram => "markitdown is not installed.",
+        ErrorCode::MissingProgram => "this installation does not include markitdown.",
         ErrorCode::Cancelled => "the job was cancelled.",
         ErrorCode::Internal => "the app failed.",
     }
