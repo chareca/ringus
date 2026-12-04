@@ -1,0 +1,35 @@
+# Version updates. Security updates are a repository setting: keep them active (SECURITY_NOTIONS.md §12).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+
+  # markitdown. After an update, run scripts/markitdown/build.sh: it makes a test with a Word file.
+  - package-ecosystem: "pip"
+    directory: "/scripts/markitdown"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "magika" # magika.py replaces it.
+      - dependency-name: "lxml"
+        versions: ["6.2.0"] # Word files fail.
