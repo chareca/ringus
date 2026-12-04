@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -22,7 +22,7 @@ use mupdf::{
 use serde_json::{Value, json};
 
 use crate::{
-    clean::clean,
+    copy::Source,
     jobs::{Reply, Request},
     tools::{self, ErrorCode, Failure, Job, Kind, Page, Progress, parse_pages},
 };
@@ -209,7 +209,7 @@ fn open_to_change(path: &str, password: Option<&str>) -> Result<(PdfDocument, bo
     Ok((pdf, locked))
 }
 
-fn count(pdf: &Document) -> Result<usize> {
+pub fn count(pdf: &Document) -> Result<usize> {
     Ok(pdf.page_count()?.max(0) as usize)
 }
 
@@ -241,366 +241,24 @@ fn groups(text: &str, count: usize) -> Result<Vec<Vec<Page>>> {
         .ok_or(ErrorCode::InvalidOption.into())
 }
 
-/// Writes the values that the page gets from its parents into the page. Then the page can move.
-fn flatten(page: &mut PdfObject) -> Result<()> {
-    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
-        if let Some(value) = page.get_dict_inheritable(key)? {
-            page.dict_put(key, value)?;
-        }
+/// An empty PDF with the passwords and the restrictions of the input, if it has them.
+fn empty(pdf: &PdfDocument, path: &str, password: Option<&str>) -> Result<Option<Vec<u8>>> {
+    if pdf.trailer()?.get_dict("Encrypt")?.is_none() {
+        return Ok(None);
     }
-    Ok(())
-}
-
-/// Keeps only these pages, in this sequence. The form fields and the links of these pages stay.
-fn select(pdf: &mut PdfDocument, pages: &[Page]) -> Result<()> {
-    let total = count(pdf)?;
-    let outlines = pdf.outlines()?;
-    let mut all = (0..total as i32)
-        .map(|page| pdf.find_page(page))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut moved = HashMap::new();
-    let mut kept = HashSet::new();
-    let mut angles = Vec::new();
-    for page in &mut all {
-        flatten(page)?;
-        angles.push(
-            page.get_dict("Rotate")?
-                .map_or(Ok(0), |angle| angle.as_int())?,
-        );
-    }
-    let mut result = Vec::new();
-    for (position, page) in pages.iter().enumerate() {
-        let index = page.number - 1;
-        let mut object = all[index].clone();
-        if moved.contains_key(&(index as u32)) {
-            object = pdf.add_object(&object.copy_dict()?)?; // the same page a second time
-        }
-        moved.entry(index as u32).or_insert(position as u32);
-        let angle = (angles[index] + page.rotation).rem_euclid(360);
-        object.dict_put("Rotate", PdfObject::new_int(angle)?)?;
-        pdf.insert_page((total + position) as i32, &object)?;
-        result.push(object);
-        kept.insert(all[index].as_indirect()?);
-        kept.extend(notes(&all[index])?);
-    }
-    pdf.delete_pages(0..total)?;
-    // The labels belong to positions, not to pages.
-    pdf.catalog()?.dict_delete("PageLabels")?;
-    if moved.len() == total {
-        return Ok(());
-    }
-
-    // Links, fields and tags can still refer to the removed pages. Delete the objects, not only the pages.
-    for page in &all {
-        for number in notes(page)?.into_iter().chain([page.as_indirect()?]) {
-            if !kept.contains(&number) {
-                pdf.delete_object(number)?;
-            }
-        }
-    }
-    if let Some(mut form) = pdf.catalog()?.get_dict("AcroForm")? {
-        form.dict_delete("XFA")?;
-        if let Some(mut fields) = form.get_dict("Fields")? {
-            remove_empty(pdf, &mut fields)?;
-        }
-    }
-    set_outlines(pdf, &move_outlines(outlines, &moved))?;
-    let mut removed = HashSet::new();
-    for page in &all {
-        removed.insert(page.as_indirect()?);
-    }
-    removed.retain(|page| !kept.contains(page));
-    clean(pdf, &result, &removed)
-}
-
-/// The object numbers of the links, comments and fields of a page.
-fn notes(page: &PdfObject) -> Result<Vec<i32>> {
-    let Some(notes) = page.get_dict("Annots")? else {
-        return Ok(Vec::new());
-    };
-    let mut numbers = Vec::new();
-    for index in 0..notes.len()? {
-        if let Some(note) = notes
-            .get_array(index as i32)?
-            .filter(|note| note.is_indirect().unwrap_or(false))
-        {
-            numbers.push(note.as_indirect()?);
-        }
-    }
-    Ok(numbers)
-}
-
-/// Removes the form fields that are on no page. Their values must not stay in the file.
-fn remove_empty(pdf: &mut PdfDocument, fields: &mut PdfObject) -> Result<()> {
-    for index in (0..fields.len()? as i32).rev() {
-        let field = fields
-            .get_array(index)?
-            .filter(|field| field.is_dict().unwrap_or(false));
-        // A field can have a removed page and not be in the list of that page.
-        let mut empty = match &field {
-            Some(field) => field
-                .get_dict("P")?
-                .is_some_and(|page| !page.is_dict().unwrap_or(false)),
-            None => true,
-        };
-        if let Some(field) = field
-            && let Some(mut kids) = field.get_dict("Kids")?
-        {
-            remove_empty(pdf, &mut kids)?;
-            empty |= kids.len()? == 0;
-            if empty && field.is_indirect()? {
-                pdf.delete_object(field.as_indirect()?)?;
-            }
-        }
-        if empty {
-            fields.array_delete(index)?;
-        }
-    }
-    Ok(())
-}
-
-/// Copies all the pages of `source` to the end of `target`, with their links and fields. Returns the bookmarks.
-fn append(target: &mut PdfDocument, source: &mut PdfDocument) -> Result<Vec<Outline>> {
-    let (first, total) = (count(target)? as u32, count(source)? as u32);
-    let outlines = move_outlines(
-        source.outlines()?,
-        &(0..total).map(|page| (page, first + page)).collect(),
-    );
-    let mut map = target.new_graft_map()?;
-
-    // Links connect pages, and the recursion of MuPDF has a limit. So copy the pages first, then the links.
-    let mut pages = Vec::new();
-    for index in 0..total {
-        let mut page = source.find_page(index as i32)?;
-        flatten(&mut page)?;
-        pages.push((page.clone(), page.get_dict("Annots")?));
-    }
-    for (page, _) in &mut pages {
-        for key in ["Parent", "Annots", "B", "StructParents"] {
-            page.dict_delete(key)?;
-        }
-    }
-    let mut copies = Vec::new();
-    for (index, (page, notes)) in pages.into_iter().enumerate() {
-        let copy = map.graft_object(&page)?;
-        target.insert_page(first as i32 + index as i32, &copy)?;
-        copies.push((copy, notes));
-    }
-    let catalog = source.catalog()?;
-    let names = [
-        Some(source.load_name_tree(PdfObject::new_name("Dests")?)?),
-        catalog.get_dict("Dests")?,
-    ];
-    for (mut copy, notes) in copies {
-        let Some(notes) = notes else { continue };
-        for index in 0..notes.len()? {
-            if let Some(mut note) = notes
-                .get_array(index as i32)?
-                .filter(|note| note.is_dict().unwrap_or(false))
-            {
-                resolve_name(&mut note, "Dest", &names)?;
-                if let Some(mut action) = note.get_dict("A")? {
-                    resolve_name(&mut action, "D", &names)?;
-                }
-            }
-        }
-        copy.dict_put("Annots", map.graft_object(&notes)?)?;
-    }
-    if let Some(layers) = catalog.get_dict("OCProperties")? {
-        append_layers(target, &map.graft_object(&layers)?)?;
-    }
-    if let Some(form) = catalog.get_dict("AcroForm")? {
-        let form = map.graft_object(&form.copy_dict().and_then(|mut form| {
-            form.dict_delete("XFA")?; // a second copy of the form, for the old Adobe programs
-            Ok(form)
-        })?)?;
-        append_form(target, form)?;
-    }
-    Ok(outlines)
-}
-
-/// A link can use a name from a list of the document. The new file does not have this list.
-fn resolve_name(link: &mut PdfObject, key: &str, names: &[Option<PdfObject>]) -> Result<()> {
-    let Some(value) = link.get_dict(key)? else {
-        return Ok(());
-    };
-    let name = if value.is_name()? {
-        String::from_utf8_lossy(&value.as_name()?).into_owned()
-    } else if value.is_string()? {
-        value.as_string_lossy()?
-    } else {
-        return Ok(());
-    };
-    for names in names
-        .iter()
-        .flatten()
-        .filter(|names| names.is_dict().unwrap_or(false))
-    {
-        if let Some(found) = names.get_dict(name.as_str())? {
-            let page = if found.is_dict()? {
-                found.get_dict("D")?
-            } else {
-                Some(found)
-            };
-            return page.map_or(Ok(()), |page| Ok(link.dict_put(key, page)?));
-        }
-    }
-    Ok(())
-}
-
-/// Adds the layers of one file. A layer that is hidden in the input must stay hidden.
-fn append_layers(target: &mut PdfDocument, new: &PdfObject) -> Result<()> {
-    let mut catalog = target.catalog()?;
-    if catalog.get_dict("OCProperties")?.is_none() {
-        let mut layers = target.new_dict()?;
-        layers.dict_put("OCGs", target.new_array()?)?;
-        layers.dict_put("D", target.new_dict()?)?;
-        catalog.dict_put("OCProperties", layers)?;
-    }
-    let mut layers = catalog
-        .get_dict("OCProperties")?
-        .ok_or(ErrorCode::Internal)?;
-    let mut config = layers.get_dict("D")?.ok_or(ErrorCode::Internal)?;
-    extend(target, &mut layers, "OCGs", new)?;
-    let Some(new_config) = new.get_dict("D")? else {
-        return Ok(());
-    };
-    for key in ["OFF", "Order", "AS", "RBGroups", "Locked"] {
-        extend(target, &mut config, key, &new_config)?;
-    }
-    if new_config.get_dict("Intent")?.is_some() {
-        config.dict_put("Intent", PdfObject::new_name("All")?)?;
-    }
-    // All the layers of this file are hidden, but not the layers in the list "ON".
-    let base = new_config
-        .get_dict("BaseState")?
-        .map(|base| base.as_name())
-        .transpose()?;
-    if base.as_deref() == Some(b"OFF") {
-        let numbers = |list: Option<PdfObject>| -> Result<Vec<(i32, PdfObject)>> {
-            let mut numbers = Vec::new();
-            for item in list.iter().flat_map(|list| list.array_iter()).flatten() {
-                let item = item?;
-                numbers.push((item.as_indirect()?, item));
-            }
-            Ok(numbers)
-        };
-        let visible = numbers(new_config.get_dict("ON")?)?;
-        let mut hidden = target.new_array()?;
-        for (number, layer) in numbers(new.get_dict("OCGs")?)? {
-            if visible.iter().all(|(other, _)| *other != number) {
-                hidden.array_push(layer)?;
-            }
-        }
-        let mut list = target.new_dict()?;
-        list.dict_put("OFF", hidden)?;
-        extend(target, &mut config, "OFF", &list)?;
-    }
-    Ok(())
-}
-
-/// Adds the items of the list `key` in `new` to the same list in `old`.
-fn extend(target: &PdfDocument, old: &mut PdfObject, key: &str, new: &PdfObject) -> Result<()> {
-    let Some(items) = new.get_dict(key)? else {
-        return Ok(());
-    };
-    if old.get_dict(key)?.is_none() {
-        old.dict_put(key, target.new_array()?)?;
-    }
-    let mut list = old.get_dict(key)?.ok_or(ErrorCode::Internal)?;
-    for item in items.array_iter()? {
-        list.array_push(item?)?;
-    }
-    Ok(())
-}
-
-/// Adds the fields of one file to the form of the new file.
-fn append_form(target: &mut PdfDocument, mut form: PdfObject) -> Result<()> {
-    let mut catalog = target.catalog()?;
-    let Some(fields) = form.get_dict("Fields")? else {
-        return Ok(());
-    };
-    for index in 0..fields.len()? {
-        let Some(mut field) = fields.get_array(index as i32)? else {
-            continue;
-        };
-        for key in ["DA", "Q"] {
-            if let (None, Some(value)) = (field.get_dict(key)?, form.get_dict(key)?) {
-                field.dict_put(key, value)?;
-            }
-        }
-    }
-    let Some(mut all) = catalog.get_dict("AcroForm")? else {
-        form.dict_delete("SigFlags")?; // a signature is not valid in a different file
-        return Ok(catalog.dict_put("AcroForm", form)?);
-    };
-    // Fields with the same name share their value. A parent with a new name keeps them separate.
-    let mut everything = all.get_dict("Fields")?.ok_or(ErrorCode::Internal)?;
-    let mut parent = target.new_dict()?;
-    parent.dict_put(
-        "T",
-        PdfObject::new_string(&format!("file{}", count(target)?))?,
-    )?;
-    parent.dict_put("Kids", fields.clone())?;
-    let parent = target.add_object(&parent)?;
-    for index in 0..fields.len()? {
-        if let Some(mut field) = fields.get_array(index as i32)? {
-            field.dict_put("Parent", parent.clone())?;
-        }
-    }
-    everything.array_push(parent)?;
-    if let Some(value) = form.get_dict("NeedAppearances")? {
-        all.dict_put("NeedAppearances", value)?;
-    }
-    extend(target, &mut all, "CO", &form)?;
-    match (all.get_dict("DR")?, form.get_dict("DR")?) {
-        (None, Some(fonts)) => all.dict_put("DR", fonts)?,
-        (Some(mut old), Some(new)) => add_missing(&mut old, &new, true)?,
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Adds the fonts and the other resources that the form does not have.
-fn add_missing(old: &mut PdfObject, new: &PdfObject, groups: bool) -> Result<()> {
-    for entry in new.dict_iter()? {
-        let (key, value) = entry?;
-        match old.get_dict(key.clone())? {
-            None => old.dict_put(key, value)?,
-            Some(mut group) if groups && group.is_dict()? && value.is_dict()? => {
-                add_missing(&mut group, &value, false)?
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Keeps the bookmarks of the pages in `moved`, the web links, and the groups that are not empty.
-fn move_outlines(outlines: Vec<Outline>, moved: &HashMap<u32, u32>) -> Vec<Outline> {
-    let mut kept = Vec::new();
-    for mut outline in outlines {
-        let down = move_outlines(outline.down, moved);
-        let keep = match &mut outline.dest {
-            Some(dest) => {
-                let page = moved.get(&dest.loc.page_number);
-                page.inspect(|page| dest.loc.page_number = **page).is_some()
-            }
-            None => {
-                !down.is_empty()
-                    || outline
-                        .uri
-                        .as_ref()
-                        .is_some_and(|uri| !uri.starts_with('#'))
-            }
-        };
-        if keep {
-            kept.push(Outline { down, ..outline });
-        } else {
-            kept.extend(down);
-        }
-    }
-    kept
+    let mut pdf = open_to_change(path, password)?.0;
+    let pages = pdf.new_object_from_str("<</Type/Pages/Kids[]/Count 0>>")?;
+    let mut catalog = pdf.new_object_from_str("<</Type/Catalog>>")?;
+    catalog.dict_put("Pages", pdf.add_object(&pages)?)?;
+    pdf.catalog()?.write_object(&catalog)?;
+    pdf.trailer()?.dict_delete("Info")?;
+    let mut options = PdfWriteOptions::default();
+    options
+        .set_garbage_level(2)
+        .set_encryption(Encryption::Keep);
+    let mut empty = Vec::new();
+    pdf.write_to_with_options(&mut empty, options)?;
+    Ok(Some(empty))
 }
 
 fn set_outlines(pdf: &mut PdfDocument, outlines: &[Outline]) -> Result<()> {
@@ -848,14 +506,17 @@ impl Run<'_> {
         let images = self.folder.join("image").to_string_lossy().into_owned();
         for (index, input) in self.job.inputs.iter().enumerate() {
             self.step(index, 0.0);
-            let (mut pdf, locked) = if tools::kind(Path::new(input)) == Kind::Image {
+            let (pdf, locked) = if tools::kind(Path::new(input)) == Kind::Image {
                 write_images(std::slice::from_ref(input), &images, true, 0.0, |_| {})?;
                 open_to_change(&images, None)?
             } else {
                 open_to_change(input, self.job.password.as_deref())?
             };
             protected |= locked;
-            outlines.extend(append(&mut result, &mut pdf)?);
+            let pages = groups("", count(&pdf)?)?.concat();
+            let mut source = Source::new(pdf)?;
+            outlines.extend(source.copy(&mut result, &pages)?);
+            source.copy_files(&result)?;
         }
         ask_more_time(count(&result)?);
         set_outlines(&mut result, &outlines)?;
@@ -912,13 +573,24 @@ impl Run<'_> {
                 if parts[0].is_empty() {
                     return Err(ErrorCode::InvalidOption.into());
                 }
+                let empty = empty(&pdf, input, job.password.as_deref())?;
+                let mut source = Source::new(pdf)?;
                 let total = parts.len();
                 for (part, pages) in parts.iter().enumerate() {
                     self.step(index, part as f32 / total as f32);
-                    if part > 0 {
-                        pdf = open_to_change(input, job.password.as_deref())?.0;
+                    let mut pdf = match &empty {
+                        Some(empty) => PdfDocument::from_copied_bytes(empty)?,
+                        None => PdfDocument::new(),
+                    };
+                    if pdf.needs_password()? {
+                        pdf.authenticate(password.unwrap_or_default())?;
                     }
-                    select(&mut pdf, pages)?;
+                    let outlines = source.copy(&mut pdf, pages)?;
+                    source.copy_colors(&pdf)?;
+                    if count(&pdf)? != pages.len() {
+                        return Err(Failure::new(ErrorCode::Internal, "number of pages"));
+                    }
+                    set_outlines(&mut pdf, &outlines)?;
                     let number = (job.tool == "split").then_some(part + 1);
                     let target = self.create(input, number, "pdf")?;
                     self.save(&pdf, &target, encryption, password)?;

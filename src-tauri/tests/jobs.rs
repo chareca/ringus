@@ -362,6 +362,8 @@ fn fields_links_and_bookmarks_stay() {
 fn content(path: &str) -> String {
     let pdf = PdfDocument::open(path).unwrap();
     let mut text = String::new();
+    text += &pdf.trailer().unwrap().to_string();
+    text += &String::from_utf8_lossy(&fs::read(path).unwrap());
     for number in 1..pdf.count_objects().unwrap() as i32 {
         text += &format!(
             "{number}: {:?}\n",
@@ -1136,7 +1138,7 @@ fn shared(folder: &Path, name: &str, inherited: bool) -> String {
     let page = |n: usize| {
         format!(
             "/OC /L{n} BDC /G{n} gs BT /F{n} 12 Tf 5 150 Td (page {n}) Tj ET EMC
-q 50 0 0 50 10 10 cm /I{n} Do Q /Pattern cs /P{n} scn 100 100 50 50 re f /X{n} Do /Y{n} Do /Span /M{n} BDC EMC"
+q 50 0 0 50 10 10 cm /I{n} Do Q /Pattern cs /P{n} scn 100 100 50 50 re f /X{n} Do /Y{n} Do /Span /M{n} BDC EMC BT /T 20 Tf 150 20 Td (a) Tj ET"
         )
     };
     let resources = "20 0 R";
@@ -1150,12 +1152,15 @@ q 50 0 0 50 10 10 cm /I{n} Do Q /Pattern cs /P{n} scn 100 100 50 50 re f /X{n} D
             .map(|n| format!("/{group}{n} {} 0 R", first + n))
             .collect::<String>()
     };
+    let field = "<</Type/Annot/Subtype/Widget/Rect[0 0 9 9]";
+    // This font is not a separate object.
+    let letters = "<</Type/Font/Subtype/Type3/FontBBox[0 0 9 9]/FontMatrix[.1 0 0 .1 0 0]/FirstChar 97/LastChar 97/Widths[9]/Encoding<</Differences[97/a]>>/CharProcs<</a 83 0 R>>/Resources 20 0 R>>";
     let mut objects = vec![
-        (1, "<</Type/Catalog/Pages 2 0 R/Threads[70 0 R]/Metadata 72 0 R/PieceInfo<</App<</Private(hidden piece)>>>>/Dests<</hidden-old[4 0 R/Fit]/one[3 0 R/Fit]>>/Names<</Dests 73 0 R/IDS<</Names[(hidden-id)74 0 R]>>>>/AcroForm<</Fields[75 0 R]/DR 20 0 R>>/PageLabels<</Nums[0<</P(a-)>>1<</P(hidden-)>>]>>/OCProperties<</OCGs[51 0 R 52 0 R 53 0 R]/D<</Order[51 0 R 52 0 R 53 0 R]>>>>>>".to_owned()),
+        (1, "<</Type/Catalog/Pages 2 0 R/Threads[70 0 R]/Metadata 72 0 R/Perms<</DocMDP 90 0 R>>/DSS<</Certs[91 0 R]>>/DPartRoot<</DPartRootNode 92 0 R>>/OpenAction<</S/JavaScript/JS(hidden script)>>/PieceInfo<</App<</Private(hidden piece)>>>>/Dests<</hidden-old[4 0 R/Fit]/one[3 0 R/Fit]>>/Names<</Dests 73 0 R/EmbeddedFiles<</Names[(hidden file)93 0 R]>>/IDS<</Names[(hidden-id)74 0 R]>>>>/AcroForm<</SigFlags 3/Fields[75 0 R 76 0 R 90 0 R]/CO[75 0 R null 77 0 R]/DR 20 0 R>>/PageLabels<</Nums[0<</P(a-)>>1<</P(hidden-)>>]>>/OCProperties<</OCGs[51 0 R 52 0 R 53 0 R]/D<</Order[51 0 R 52 0 R[(hidden label)52 0 R][(public label)53 0 R[(hidden label)]]]>>>>>>".to_owned()),
         (2, format!("<</Type/Pages/Kids[3 0 R 6 0 R 5 0 R]/Count 3/MediaBox[0 0 200 200]{parent}>>")),
         (6, format!("<</Type/Pages/Parent 2 0 R/Kids[4 0 R]/Count 1{parent}>>")),
         (20, format!(
-            "<</XObject<<{}{}{}/Both 80 0 R>>/Font<<{}>>/Pattern<<{}>>/ExtGState<<{}>>/Properties<<{}{}>>/ColorSpace<</DefaultGray 81 0 R>>>>",
+            "<</XObject<<{}{}{}/Both 80 0 R>>/Font<<{}/T {letters}>>/Pattern<<{}>>/ExtGState<<{}>>/Properties<<{}{}>>/ColorSpace<</DefaultGray 81 0 R>>>>",
             names("I", 20), names("X", 23), names("Y", 26), names("F", 30), names("P", 33), names("G", 36), names("L", 50), names("M", 53)
         )),
         (70, "<</F 71 0 R/I<</Title(hidden thread)>>>>".into()),
@@ -1163,6 +1168,18 @@ q 50 0 0 50 10 10 cm /I{n} Do Q /Pattern cs /P{n} scn 100 100 50 50 re f /X{n} D
         (72, stream("/Type/Metadata/Subtype/XML", "<xmp:Thumbnails>hidden thumbnail</xmp:Thumbnails>")),
         (73, "<</Kids[<</Limits[(a)(hidden-name)]/Names[(a)[3 0 R/Fit](hidden-name)<</D[4 0 R/Fit]>>]>>]>>".into()),
         (74, stream("", "hidden capture")),
+        (76, "<</FT/Btn/T(group)/Kids[77 0 R 78 0 R 79 0 R]>>".into()),
+        (77, format!("{field}/T(public)/P 4 0 R/Parent 76 0 R/AS/On/AP<</N<</On 27 0 R/Off null>>>>/A<</S/SubmitForm/Fields[75 0 R 79 0 R]/Next[<</S/GoTo/D(hidden-name)/SD[94 0 R]>><</S/GoToDp/Dp 92 0 R>>]>>>>")),
+        (78, format!("{field}/T(hidden kid)/P 4 0 R/Parent 76 0 R/AP<</N 28 0 R>>>>")),
+        (79, "<</T(hidden group)/V(hidden)/Parent 76 0 R/Kids[95 0 R]>>".into()),
+        (95, format!("{field}/T(x)/Parent 79 0 R/V(hidden)>>")),
+        (83, stream("", "9 0 0 0 9 9 d1 0 0 9 9 re f")),
+        (84, "<</Type/Annot/Subtype/Link/Rect[0 0 5 5]/Dest(hidden-name)>>".into()),
+        (90, format!("{field}/FT/Sig/T(hidden signature)/P 4 0 R/V<</Type/Sig/Reason(hidden reason)/Reference[<</Data 1 0 R>>]>>>>")),
+        (91, stream("", "hidden certificate")),
+        (92, "<</Type/DPart/Start 4 0 R/DPM<</Name(hidden part)>>>>".into()),
+        (93, "<</Type/Filespec/F(hidden.xml)/EF<</F 91 0 R>>>>".into()),
+        (94, "<</S/P/Pg 4 0 R/ActualText(hidden tag)>>".into()),
         (75, "<</FT/Tx/T(hidden field)/Subtype/Widget/Rect[0 0 9 9]/P 4 0 R>>".into()),
         (80, form("", "% both")),
         (81, "[/CalGray<</WhitePoint[1 1 1]/Gamma 2.2>>]".into()),
@@ -1170,9 +1187,11 @@ q 50 0 0 50 10 10 cm /I{n} Do Q /Pattern cs /P{n} scn 100 100 50 50 re f /X{n} D
     for n in 1..4 {
         let word = if n == 2 { "hidden" } else { "public" };
         let beads = if n == 1 {
-            "/B[71 0 R]/Thumb 82 0 R/PieceInfo<</App<</Private(hidden page 2)>>>>"
+            "/B[71 0 R]/Thumb 82 0 R/PieceInfo<</App<</Private(hidden page 2)>>>>/Annots[null 77 0 R 84 0 R]"
+        } else if n == 2 {
+            "/Annots[78 0 R 90 0 R 95 0 R]"
         } else {
-            ""
+            "/Annots 99 0 R"
         };
         objects.extend([
             (n + 2, format!("<</Type/Page/Parent {} 0 R/Contents {} 0 R{own}{beads}>>", if n == 2 { 6 } else { 2 }, n + 6)),
@@ -1241,6 +1260,8 @@ fn nothing_of_a_removed_page_stays() {
             ];
             assert!(result == expected, "{tool}");
             assert_eq!(texts(&files[0])[0].lines().next(), Some("page 1"));
+            assert_eq!(details(&files[0]).2, ["group.public"]);
+            assert!(content(files.last().unwrap()).contains("public label"));
         }
     }
 }
@@ -1256,7 +1277,8 @@ fn a_different_group_cannot_read_the_result() {
     let groups = String::from_utf8(groups.stdout).unwrap();
     let own = fs::metadata(&input).unwrap().gid().to_string();
     let Some(other) = groups.split_whitespace().find(|group| **group != own) else {
-        panic!("this user has only one group");
+        eprintln!("not examined: this user has only one group");
+        return;
     };
     assert!(
         Command::new("chgrp")
@@ -1400,4 +1422,124 @@ fn a_damaged_object_does_not_bring_the_removed_pages_back() {
         texts(&run(&dir, "merge", &[&damaged, &damaged], &[]).unwrap()[0]).len(),
         6
     );
+}
+
+/// A `null` or a reference to a missing object means that there is no value.
+#[test]
+fn null_means_no_value() {
+    let dir = folder("null");
+    let input = write(
+        &dir,
+        "x.pdf",
+        "%PDF-1.7
+1 0 obj <</Type/Catalog/Pages 2 0 R/Names null/Outlines 99 0 R/OCProperties<</OCGs[null 99 0 R]/D<</OFF[null]/Order null>>>>/AcroForm<</Fields[null 7 0 R 99 0 R]/CO[null 99 0 R 7 0 R]/DR<</Font null/Encoding 99 0 R>>>>>> endobj
+2 0 obj <</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3/MediaBox[0 0 200 200]/Resources<</XObject<</A null/B 99 0 R>>/Font<</F 6 0 R/G null>>/Pattern null/Properties 99 0 R>>>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/Contents[null 8 0 R 99 0 R]/Annots[null 99 0 R 7 0 R]>> endobj
+4 0 obj <</Type/Page/Parent 2 0 R/Contents null/Annots 99 0 R/Rotate null>> endobj
+5 0 obj <</Type/Page/Parent 2 0 R/Contents 99 0 R/Annots null>> endobj
+6 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj
+7 0 obj <</Type/Annot/Subtype/Widget/FT/Tx/T(name)/Rect[0 0 9 9]/P 99 0 R/Parent null/AP<</N null/D 99 0 R/R<</On null>>>>/MK null/A null>> endobj
+8 0 obj <</Length 60>> stream
+/A Do /B Do /G 9 Tf BT /F 12 Tf 20 100 Td (text) Tj ET      
+endstream endobj
+trailer <</Root 1 0 R>>\n",
+    );
+    for (tool, options) in [
+        ("remove", &[("pages", "2")][..]),
+        ("extract", &[("pages", "1")]),
+        ("organize", &[("pages", "2,1")]),
+        ("split", &[]),
+    ] {
+        let mut file = run(&dir, tool, &[&input], options).unwrap().remove(0);
+        for _ in 0..2 {
+            assert!(texts(&file).contains(&"text".into()), "{tool}");
+            assert_eq!(details(&file).2, ["name"], "{tool}");
+            // Ringus must also read the file that it writes.
+            let all = format!("1-{}", texts(&file).len());
+            file = run(&dir, "organize", &[&file], &[("pages", &all)])
+                .unwrap()
+                .remove(0);
+        }
+    }
+    let merged = run(&dir, "merge", &[&input, &input], &[])
+        .unwrap()
+        .remove(0);
+    assert_eq!(details(&merged).2, ["name", "file6.name"]);
+    let files = run(&dir, "remove", &[&merged], &[("pages", "1")]).unwrap();
+    assert_eq!(details(&files[0]).2, ["file6.name"]);
+}
+
+#[test]
+fn a_page_that_is_two_times_in_the_file_has_its_own_fields() {
+    let dir = folder("twice");
+    // The page of the field "value" is not correct.
+    let text = fs::read_to_string(form(&dir, "x.pdf")).unwrap();
+    let input = write(
+        &dir,
+        "x.pdf",
+        text.replace("/Rect[9 9 99 99]/P 3 0 R", "/Rect[9 9 99 99]/P 4 0 R"),
+    );
+    let twice = run(&dir, "organize", &[&input], &[("pages", "1,1,3")])
+        .unwrap()
+        .remove(0);
+    assert_eq!(details(&twice).2, ["value", "value"]);
+    assert_eq!(details(&twice).1, [Some(2), Some(2)]);
+    let one = run(&dir, "remove", &[&twice], &[("pages", "1")])
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        (texts(&one).len(), details(&one).2),
+        (2, vec!["value".to_owned()])
+    );
+    let form = PdfDocument::open(&one).unwrap().catalog().unwrap();
+    let form = form.get_dict("AcroForm").unwrap().unwrap();
+    assert_eq!(form.get_dict("Fields").unwrap().unwrap().len().unwrap(), 1);
+}
+
+#[test]
+fn hidden_layers_stay_hidden_in_a_part_of_a_file() {
+    let dir = folder("layers of a part");
+    let plain = pdf(&dir, "plain.pdf", &["plain"]);
+    for config in [
+        "/OFF[7 0 R]/Order[(A)[6 0 R]]",
+        "/BaseState/OFF/ON[null 6 0 R]",
+    ] {
+        let merged = run(
+            &dir,
+            "merge",
+            &[&layers(&dir, "x.pdf", config), &plain],
+            &[],
+        )
+        .unwrap();
+        for (pages, expected) in [("1", true), ("2", false)] {
+            let file = run(&dir, "extract", &[&merged[0]], &[("pages", pages)])
+                .unwrap()
+                .remove(0);
+            assert_eq!(texts(&file), [if expected { "visible" } else { "plain" }]);
+            assert_eq!(content(&file).contains("/OCG"), expected);
+        }
+    }
+}
+
+/// Example: an invoice with its XML file.
+#[test]
+fn merge_keeps_the_attachments() {
+    let dir = folder("attachments");
+    let input = pdf(&dir, "plain.pdf", &["one"]);
+    let mut document = PdfDocument::open(&input).unwrap();
+    let options = mupdf::pdf::EmbeddedFileOptions::new("invoice.xml");
+    document
+        .add_embedded_file("invoice", b"<total>9</total>", options)
+        .unwrap();
+    let with_file = dir.join("with file.pdf").to_str().unwrap().to_owned();
+    document.save(&with_file).unwrap();
+    let merged = run(&dir, "merge", &[&with_file, &input, &with_file], &[]).unwrap();
+    let merged = PdfDocument::open(&merged[0]).unwrap();
+    let files = merged.embedded_files().unwrap();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        assert_eq!(file.filename.as_deref(), Some("invoice.xml"));
+        let data = merged.load_embedded_file(&file.name).unwrap().unwrap();
+        assert_eq!(data, b"<total>9</total>");
+    }
 }

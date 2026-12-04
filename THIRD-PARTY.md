@@ -391,12 +391,10 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | gumbo-parser | Apache-2.0 |
 | HarfBuzz | MIT-Modern-Variant |
 | jbig2dec | AGPL-3.0 |
-| Leptonica | BSD-2-Clause |
 | libjpeg | IJG |
 | Little CMS | MIT |
 | MuPDF | AGPL-3.0 |
 | OpenJPEG | BSD-2-Clause |
-| Tesseract | Apache-2.0 |
 | URW fonts | OFL-1.1 |
 | zlib | Zlib |
 
