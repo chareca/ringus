@@ -140,6 +140,7 @@
   "needs.extract": "Dejá un solo PDF.",
   "needs.remove": "Dejá un solo PDF.",
   "needs.other": "Esta herramienta solo usa PDF.",
+  "files.limit": "Ringus abre hasta {count} archivos por vez. Quedan {waiting} para después.",
   "handoff.wait": "Llegaron archivos nuevos. Se abren cuando termines con esto.",
   "mini.over": "¡Soltalos acá!",
   "mini.looking": "Mirando…",

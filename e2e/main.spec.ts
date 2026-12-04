@@ -490,16 +490,14 @@ test("the preview in the settings shows the fire when the animation is off", asy
   expect(colors).toBe(true);
 });
 
-for (const path of ["/", "/mini.html"]) {
-  test(`${path}: files that the inspection rejects do not stop the next files`, async ({ page }) => {
-    await page.goto(path);
-    await expect(page.getByText("Soltá tus archivos")).toBeVisible();
-    await drag(page, "drop", ...Array.from({ length: 1001 }, (_, i) => `${i}.pdf`));
-    await expect(page.locator("#notice")).not.toHaveText(/^(Mirando…)?$/);
-    await drag(page, "drop", "b.pdf");
-    await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
-  });
-}
+test("the mini window: files that the inspection rejects do not stop the next files", async ({ page }) => {
+  await page.goto("/mini.html");
+  await expect(page.getByText("Soltá tus archivos")).toBeVisible();
+  await drag(page, "drop", ...Array.from({ length: 1001 }, (_, i) => `${i}.pdf`));
+  await expect(page.locator("#notice")).not.toHaveText(/^(Mirando…)?$/);
+  await drag(page, "drop", "b.pdf");
+  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
+});
 
 test("the files of the mini window keep their order and their tool", async ({ page, context }) => {
   const mini = await context.newPage();
@@ -512,4 +510,16 @@ test("the files of the mini window keep their order and their tool", async ({ pa
   await send("merge", "/demo/b.pdf", "/demo/a.pdf");
   await expect(page.getByRole("heading", { name: "Unir PDF" })).toBeVisible();
   await expect(page.locator(".files .name")).toHaveText(["b.pdf", "a.pdf"]);
+});
+
+test("more than 1000 files: the first ones open, and the others wait", async ({ page, context }) => {
+  const mini = await context.newPage();
+  await page.goto("/");
+  await expect(page.getByText("Soltá tus archivos")).toBeVisible();
+  await mini.goto("/mini.html");
+  await mini.evaluate(() => localStorage.setItem("handoff", JSON.stringify([{ tool: null, paths: Array.from({ length: 1200 }, (_, i) => `/demo/${i}.pdf`) }])));
+  await expect(page.locator(".drop")).toContainText("1000 PDF");
+  await expect(page.locator("#notice")).toContainText("hasta 1000 archivos");
+  await page.getByRole("button", { name: "Quitar archivos" }).click();
+  await expect(page.locator(".drop")).toContainText("200 PDF");
 });

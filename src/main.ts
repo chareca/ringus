@@ -65,8 +65,10 @@ function sayWait() {
   notice.textContent = t("handoff.wait");
 }
 
+const MAX_FILES = 1000; // As in tools.rs. The other files wait.
+
 async function setFiles(paths: string[], next: Tool | undefined) {
-  const request = (asked = [...new Set(paths)]);
+  const request = (asked = [...new Set(paths)].slice(0, MAX_FILES));
   const before = tool;
   const order = files.join("\n");
   if (request.length) notice.textContent = t("mini.looking");
@@ -88,6 +90,7 @@ async function setFiles(paths: string[], next: Tool | undefined) {
   found = result;
   document.querySelector<HTMLDialogElement>("dialog.settings")?.close();
   showTool(tool === before ? next : tool); // The user can open a tool during the inspection.
+  if (waiting.size) notice.textContent = t("files.limit", { count: MAX_FILES, waiting: waiting.size });
 }
 
 async function addFiles(paths: string[]) {
