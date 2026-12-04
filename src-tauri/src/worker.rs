@@ -8,16 +8,20 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 
+use lopdf::{
+    EncryptionState, EncryptionVersion, LoadOptions, Permissions,
+    encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
+};
 use mupdf::{
     ColorParams, Colorspace, Device, Document, DocumentWriter, Image, ImageFormat, Matrix, Outline,
     Page as AnyPage, Pixmap, Rect,
     device::NativeDevice,
-    pdf::{Encryption, PdfDocument, PdfObject, PdfWriteOptions},
+    pdf::{Encryption, PdfDocument, PdfObject, PdfWriteOptions, Permission},
 };
 use serde_json::{Value, json};
 
@@ -261,6 +265,47 @@ fn empty(pdf: &PdfDocument, path: &str, password: Option<&str>) -> Result<Option
     Ok(Some(empty))
 }
 
+/// Encrypts a PDF with a new key. MuPDF before 1.28.5 makes weak keys, so lopdf does it.
+/// ponytail: this needs approximately 4 times the size of the file in memory. MuPDF 1.28.5 does not need it.
+fn encrypt(plain: Vec<u8>, path: &str, password: &str, permissions: Permission) -> Result<()> {
+    let failed = |_| Failure::new(ErrorCode::Internal, "encryption");
+    // Strict: an object that lopdf cannot read is an error. If not, the new file does not have it.
+    let options = LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let mut pdf = lopdf::Document::load_mem_with_options(&plain, options).map_err(failed)?;
+    drop(plain);
+
+    let (mut key, mut owner, mut id) = ([0; 32], [0; 16], [0; 16]);
+    for random in [&mut key[..], &mut owner, &mut id] {
+        getrandom::fill(random).map_err(|_| Failure::new(ErrorCode::Internal, "random"))?;
+    }
+    // The owner password removes the restrictions. If there are some, nobody knows it.
+    let owner = format!("{:032x}", u128::from_ne_bytes(owner));
+    let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+    let state = EncryptionState::try_from(EncryptionVersion::V5 {
+        encrypt_metadata: true,
+        crypt_filters: [(b"StdCF".to_vec(), filter)].into(),
+        file_encryption_key: &key,
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: if permissions.is_all() {
+            password
+        } else {
+            &owner
+        },
+        user_password: password,
+        permissions: Permissions::from_bits_truncate(permissions.bits().into()),
+    })
+    .map_err(|_| Failure::new(ErrorCode::InvalidOption, "password"))?;
+    pdf.encrypt(&state).map_err(failed)?;
+    let id = lopdf::Object::string_literal(id);
+    pdf.trailer.set("ID", vec![id.clone(), id]);
+    pdf.save(path)?;
+    Ok(())
+}
+
 fn set_outlines(pdf: &mut PdfDocument, outlines: &[Outline]) -> Result<()> {
     pdf.set_outlines(outlines)?;
     let first = pdf
@@ -436,26 +481,38 @@ impl Run<'_> {
     }
 
     /// Saves the PDF and opens it again to examine it. Keep: the passwords and the restrictions of the input stay.
+    /// A new encryption gets `permissions`.
     fn save(
         &self,
         pdf: &PdfDocument,
         path: &str,
         encryption: Encryption,
         password: Option<&str>,
+        permissions: Permission,
     ) -> Result<()> {
         let mut options = PdfWriteOptions::default();
         // Level 2 removes the objects that the file does not use. Higher levels are very slow in large files.
         options.set_garbage_level(2).set_compress(true);
         options.set_compress_images(true).set_compress_fonts(true);
-        options.set_encryption(encryption);
-        if let (Encryption::Aes256, Some(password)) = (encryption, password) {
-            options
-                .set_owner_password(password)
-                .set_user_password(password);
-        }
         let pages = count(pdf)?;
-        pdf.save_with_options(path, options)?;
-        let (result, locked) = open(path, password)?;
+        if encryption == Encryption::Aes256 {
+            let mut plain = Vec::new();
+            options.set_encryption(Encryption::None);
+            pdf.write_to_with_options(&mut plain, options)?;
+            // lopdf needs approximately 4 times this size of memory.
+            if plain.len() > 500_000_000 {
+                return Err(ErrorCode::FileTooLarge.into());
+            }
+            encrypt(plain, path, password.unwrap_or_default(), permissions)?;
+        } else {
+            options.set_encryption(encryption);
+            pdf.save_with_options(path, options)?;
+        }
+        let (result, locked) = open(path, password).map_err(|error| match error.code {
+            // MuPDF and lopdf do not write the characters of this password in the same way.
+            ErrorCode::WrongPassword => Failure::new(ErrorCode::InvalidOption, "password"),
+            _ => error,
+        })?;
         if count(&result)? != pages || locked != password.is_some() {
             return Err(Failure::new(ErrorCode::Internal, "check of the result"));
         }
@@ -502,6 +559,7 @@ impl Run<'_> {
     fn merge(&mut self) -> Result<()> {
         let mut result = PdfDocument::new();
         let mut protected = false;
+        let mut permissions = Permission::all();
         let mut outlines = Vec::new();
         let images = self.folder.join("image").to_string_lossy().into_owned();
         for (index, input) in self.job.inputs.iter().enumerate() {
@@ -513,6 +571,7 @@ impl Run<'_> {
                 open_to_change(input, self.job.password.as_deref())?
             };
             protected |= locked;
+            permissions &= pdf.permissions();
             let pages = groups("", count(&pdf)?)?.concat();
             let mut source = Source::new(pdf)?;
             outlines.extend(source.copy(&mut result, &pages)?);
@@ -522,12 +581,12 @@ impl Run<'_> {
         set_outlines(&mut result, &outlines)?;
         let target = self.create(&self.job.inputs[0], None, "pdf")?;
         let password = self.job.password.as_deref().filter(|_| protected);
-        let encryption = if protected {
+        let encryption = if protected || !permissions.is_all() {
             Encryption::Aes256
         } else {
             Encryption::None
         };
-        self.save(&result, &target, encryption, password)
+        self.save(&result, &target, encryption, password, permissions)
     }
 
     fn one(&mut self, index: usize, input: &str) -> Result<()> {
@@ -596,7 +655,7 @@ impl Run<'_> {
                     set_outlines(&mut pdf, &outlines)?;
                     let number = (job.tool == "split").then_some(part + 1);
                     let target = self.create(input, number, "pdf")?;
-                    self.save(&pdf, &target, encryption, password)?;
+                    self.save(&pdf, &target, encryption, password, pdf.permissions())?;
                 }
                 return Ok(());
             }
@@ -628,7 +687,7 @@ impl Run<'_> {
             _ => {} // repair: MuPDF repairs the file when it opens it.
         }
         let target = self.create(input, None, "pdf")?;
-        self.save(&pdf, &target, encryption, password)?;
+        self.save(&pdf, &target, encryption, password, pdf.permissions())?;
         if job.tool == "compress" && fs::metadata(&target)?.len() >= fs::metadata(input)?.len() {
             // fs::copy also copies the permissions.
             io::copy(&mut fs::File::open(input)?, &mut fs::File::create(&target)?)?;

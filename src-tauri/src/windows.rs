@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Files for the main window.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Handoff {
     pub tool: Option<String>,
     pub paths: Vec<String>,

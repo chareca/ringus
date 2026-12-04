@@ -89,7 +89,10 @@ impl Jobs {
         }
     }
 
-    pub fn inspect(&self, paths: Vec<String>) -> Inspection {
+    pub fn inspect(&self, paths: Vec<String>) -> Result<Inspection, ErrorCode> {
+        if paths.len() > tools::MAX_FILES {
+            return Err(ErrorCode::UnsupportedFile);
+        }
         let mut files: Vec<_> = paths
             .into_iter()
             .map(|path| FileInfo {
@@ -112,10 +115,10 @@ impl Jobs {
                 file.locked = locked;
             }
         }
-        Inspection {
+        Ok(Inspection {
             tools: tools::fitting(&files),
             files,
-        }
+        })
     }
 
     pub fn page_count(&self, path: String, password: Option<String>) -> Result<usize, ErrorCode> {
@@ -176,6 +179,11 @@ impl Jobs {
             let mut running = self.running.lock().unwrap();
             if self.stopped.load(Ordering::Relaxed) {
                 return Err(ErrorCode::Cancelled);
+            }
+            if running.contains_key(&id) {
+                let failure = Failure::new(ErrorCode::InvalidOption, "the job ID is in use");
+                self.log(tool, Some(&failure), start.elapsed());
+                return Err(failure.code);
             }
             running.insert(id.clone(), sender.clone());
         }
@@ -357,23 +365,16 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// A result is not more public than its most private input. A different group gets no permissions.
+/// If an input is not public, then only the user can read the result. The group bits can be the mask of an ACL.
 #[cfg(unix)]
 fn restrict(file: &Path, inputs: &[String]) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let Ok(result) = fs::metadata(file) else {
-        return;
-    };
-    let mut mode = result.mode() & 0o777; // The system applied the umask.
-    for input in inputs {
-        match fs::metadata(input) {
-            Ok(input) if input.gid() == result.gid() => mode &= input.mode() | 0o600,
-            Ok(input) => mode &= (input.mode() | 0o600) & 0o707,
-            Err(_) => mode = 0o600,
-        }
+    use std::os::unix::fs::PermissionsExt;
+    let public =
+        |input| fs::metadata(input).is_ok_and(|file| file.permissions().mode() & 0o44 == 0o44);
+    if !inputs.iter().all(public) {
+        // Some disks, such as a USB stick, have no permissions.
+        let _ = fs::set_permissions(file, fs::Permissions::from_mode(0o600));
     }
-    // Some disks, such as a USB stick, have no permissions.
-    let _ = fs::set_permissions(file, fs::Permissions::from_mode(mode));
 }
 
 /// The folder that Tauri also uses. The command line does not start Tauri.

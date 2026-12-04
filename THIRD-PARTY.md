@@ -17,8 +17,11 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | Component | License |
 |---|---|
 | adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| aes 0.9.4 | MIT OR Apache-2.0 |
 | aho-corasick 1.1.5 | Unlicense OR MIT |
+| alloc-no-stdlib 2.0.4 | BSD-3-Clause |
 | alloc-no-stdlib 3.0.0 | BSD-3-Clause |
+| alloc-stdlib 0.2.4 | BSD-3-Clause |
 | alloc-stdlib 0.3.0 | BSD-3-Clause |
 | anyhow 1.0.105 | MIT OR Apache-2.0 |
 | async-broadcast 0.7.2 | MIT OR Apache-2.0 |
@@ -41,9 +44,11 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | bitflags 1.3.2 | MIT/Apache-2.0 |
 | bitflags 2.13.2 | MIT OR Apache-2.0 |
 | block-buffer 0.12.1 | MIT OR Apache-2.0 |
+| block-padding 0.4.2 | MIT OR Apache-2.0 |
 | block2 0.6.2 | MIT |
 | blocking 1.7.0 | Apache-2.0 OR MIT |
 | brotli 9.1.5 | BSD-3-Clause AND MIT |
+| brotli-decompressor 5.0.3 | BSD-3-Clause/MIT |
 | brotli-decompressor 6.4.2 | BSD-3-Clause/MIT |
 | bs58 0.5.1 | MIT/Apache-2.0 |
 | byteorder 1.5.1 | Unlicense OR MIT |
@@ -53,9 +58,12 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | camino 1.2.6 | MIT OR Apache-2.0 |
 | cargo-platform 0.1.9 | MIT OR Apache-2.0 |
 | cargo_metadata 0.19.2 | MIT |
+| cbc 0.2.1 | MIT OR Apache-2.0 |
 | cfb 0.14.0 | MIT |
 | cfg-if 1.0.5 | MIT OR Apache-2.0 |
+| chacha20 0.10.2 | MIT OR Apache-2.0 |
 | chrono 0.4.45 | MIT OR Apache-2.0 |
+| cipher 0.5.2 | MIT OR Apache-2.0 |
 | concurrent-queue 2.5.0 | Apache-2.0 OR MIT |
 | const-oid 0.10.3 | Apache-2.0 OR MIT |
 | cookie 0.18.3 | MIT OR Apache-2.0 |
@@ -63,6 +71,8 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | core-foundation-sys 0.8.7 | MIT OR Apache-2.0 |
 | core-graphics 0.25.0 | MIT OR Apache-2.0 |
 | core-graphics-types 0.2.0 | MIT OR Apache-2.0 |
+| core_detect 1.0.0 | MIT/Apache-2.0 |
+| cpubits 0.1.1 | MIT OR Apache-2.0 |
 | cpufeatures 0.3.1 | MIT OR Apache-2.0 |
 | crc32fast 1.5.6 | MIT OR Apache-2.0 |
 | crossbeam-channel 0.5.17 | MIT OR Apache-2.0 |
@@ -91,7 +101,9 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | dtoa-short 0.3.5 | MPL-2.0 |
 | dunce 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | dyn-clone 1.0.20 | MIT OR Apache-2.0 |
+| ecb 0.2.1 | MIT OR Apache-2.0 |
 | embed_plist 1.2.2 | MIT OR Apache-2.0 |
+| encoding_rs 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
 | endi 1.1.1 | MIT |
 | enumflags2 0.7.12 | MIT OR Apache-2.0 |
 | enumflags2_derive 0.7.12 | MIT OR Apache-2.0 |
@@ -161,6 +173,7 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | indexmap 1.9.3 | Apache-2.0 OR MIT |
 | indexmap 2.14.2 | Apache-2.0 OR MIT |
 | infer 0.22.0 | MIT |
+| inout 0.2.6 | MIT OR Apache-2.0 |
 | is-docker 0.2.0 | MIT |
 | is-wsl 0.4.0 | MIT |
 | itoa 1.0.19 | MIT OR Apache-2.0 |
@@ -186,7 +199,9 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | litemap 0.8.3 | Unicode-3.0 |
 | lock_api 0.4.14 | MIT OR Apache-2.0 |
 | log 0.4.35 | MIT OR Apache-2.0 |
+| lopdf 0.47.0 | MIT |
 | markup5ever 0.39.0 | MIT OR Apache-2.0 |
+| md-5 0.11.0 | MIT OR Apache-2.0 |
 | memchr 2.8.3 | Unlicense OR MIT |
 | memoffset 0.9.1 | MIT |
 | mime 0.3.18 | MIT OR Apache-2.0 |
@@ -194,9 +209,11 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | mio 1.2.5 | MIT |
 | muda 0.20.0 | Apache-2.0 OR MIT |
+| multiversion_no_op 1.0.0 | Apache-2.0 OR MIT |
 | mupdf 0.8.0 | AGPL-3.0 |
 | mupdf-sys 0.8.0 | AGPL-3.0 |
 | new_debug_unreachable 1.0.6 | MIT |
+| nom 8.0.0 | MIT |
 | num-conv 0.2.2 | MIT OR Apache-2.0 |
 | num-traits 0.2.19 | MIT OR Apache-2.0 |
 | objc2 0.6.5 | MIT |
@@ -239,6 +256,9 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | proc-macro2 1.0.107 | MIT OR Apache-2.0 |
 | quick-xml 0.42.0 | MIT |
 | quote 1.0.47 | MIT OR Apache-2.0 |
+| rand 0.10.4 | MIT OR Apache-2.0 |
+| rand_core 0.10.1 | MIT OR Apache-2.0 |
+| rangemap 1.9.0 | MIT/Apache-2.0 |
 | raw-window-handle 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | ref-cast 1.0.27 | MIT OR Apache-2.0 |
 | ref-cast-impl 1.0.27 | MIT OR Apache-2.0 |
@@ -273,6 +293,7 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | sha2 0.11.3 | MIT OR Apache-2.0 |
 | signal-hook-registry 1.4.8 | MIT OR Apache-2.0 |
 | simd-adler32 0.3.10 | MIT |
+| simdutf8 0.1.5 | MIT OR Apache-2.0 |
 | siphasher 1.0.4 | MIT OR Apache-2.0 |
 | slab 0.4.12 | MIT |
 | smallvec 1.16.6 | MIT OR Apache-2.0 |
@@ -282,6 +303,7 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | soup3-sys 0.5.0 | MIT |
 | stable_deref_trait 1.2.1 | MIT OR Apache-2.0 |
 | string_cache 0.9.0 | MIT OR Apache-2.0 |
+| stringprep 0.1.5 | MIT/Apache-2.0 |
 | strsim 0.11.1 | MIT |
 | swift-rs 1.0.9 | MIT OR Apache-2.0 |
 | syn 1.0.109 | MIT OR Apache-2.0 |
@@ -325,7 +347,10 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | tray-icon 0.25.1 | MIT OR Apache-2.0 |
 | typeid 1.0.3 | MIT OR Apache-2.0 |
 | typenum 1.20.1 | MIT OR Apache-2.0 |
+| unicode-bidi 0.3.18 | MIT OR Apache-2.0 |
 | unicode-ident 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| unicode-normalization 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| unicode-properties 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-segmentation 1.13.3 | MIT OR Apache-2.0 |
 | url 2.5.9 | MIT OR Apache-2.0 |
 | urlpattern 0.6.0 | MIT |
@@ -340,6 +365,7 @@ The scanners do not see MuPDF (a Git commit) and Python (an archive). The mainta
 | webview2-com 0.39.1 | MIT |
 | webview2-com-macros 0.8.1 | MIT |
 | webview2-com-sys 0.39.1 | MIT |
+| weezl 0.2.1 | MIT OR Apache-2.0 |
 | winapi-util 0.1.11 | Unlicense OR MIT |
 | window-vibrancy 0.8.1 | Apache-2.0 OR MIT |
 | windows 0.62.2 | MIT OR Apache-2.0 |

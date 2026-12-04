@@ -279,7 +279,7 @@ fn list_tools() -> &'static [Tool] {
 
 #[tauri::command]
 async fn inspect(app: AppHandle, paths: Vec<String>) -> Result<Inspection, ErrorCode> {
-    blocking(app, |jobs| Ok(jobs.inspect(paths))).await
+    blocking(app, |jobs| jobs.inspect(paths)).await
 }
 
 #[tauri::command]

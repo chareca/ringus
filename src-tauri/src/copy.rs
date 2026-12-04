@@ -14,7 +14,7 @@ use crate::{
 
 /// The parts of a page and of an action that the new document gets.
 const PAGE: &str = "Contents Resources MediaBox CropBox BleedBox TrimBox ArtBox Rotate UserUnit Group Trans Dur Tabs VP Annots";
-const ACTION: &str = "S URI IsMap D F NewWindow N JS T H Fields Flags Next";
+const ACTION: &str = "S URI IsMap D F NewWindow N JS T H Fields Flags Next State PreserveRB";
 
 /// A document that gives its pages.
 pub struct Source {
@@ -26,6 +26,8 @@ pub struct Source {
     pages: Vec<(PdfObject, PdfObject)>,
     /// The data of the links, the comments and the fields.
     notes: HashMap<i32, PdfObject>,
+    /// The layers that a link shows or hides. The document has an empty list in their place.
+    states: HashMap<i32, Vec<PdfObject>>,
     /// The forms and patterns without the resources of other pages.
     cleaned: HashSet<i32>,
 }
@@ -33,7 +35,7 @@ pub struct Source {
 impl Source {
     /// Takes the catalog, the pages, the comments and the fields out of the document, and leaves empty objects.
     /// Then a reference in a copied object cannot bring a page or a field that must not be in the new document.
-    pub fn new(pdf: PdfDocument) -> Result<Self> {
+    pub fn new(mut pdf: PdfDocument) -> Result<Self> {
         let end = pdf.count_objects()? as i32;
         for number in 1..end {
             if let Ok(Some(object)) = pdf.new_indirect(number, 0)?.resolve() {
@@ -64,7 +66,7 @@ impl Source {
             places.push(page.clone());
             pages.push((page, data));
         }
-        let mut notes = HashMap::new();
+        let (mut notes, mut states) = (HashMap::new(), HashMap::new());
         while let Some(note) = found.pop() {
             let number = note.as_indirect()?;
             if notes.contains_key(&number)
@@ -77,7 +79,7 @@ impl Source {
             found.extend(items(&note, "Kids")?);
             found.extend(note.get_dict("Parent")?);
             let mut data = if number == 0 { note } else { note.copy_dict()? };
-            resolve_names(&mut data, &dests, 0)?;
+            resolve_names(&mut pdf, &mut data, &dests, &mut states, 0)?;
             data.dict_delete("Kids")?;
             if is(&data, "FT", "Sig")? {
                 data.dict_delete("V")?; // a signature is not valid in a different file
@@ -94,6 +96,7 @@ impl Source {
             catalog,
             pages,
             notes,
+            states,
             cleaned: HashSet::new(),
         };
         for mut place in places {
@@ -316,6 +319,14 @@ impl Source {
                 extend(copier.target, &mut config, "OFF", hidden)?;
             }
         }
+        for (number, state) in &self.states {
+            let mut list = copier
+                .map
+                .graft_object(&self.pdf.new_indirect(*number, 0)?)?;
+            for item in copier.used(state.clone(), end)? {
+                list.array_push(item)?;
+            }
+        }
         extend(copier.target, &mut layers, "OCGs", all)
     }
 
@@ -476,8 +487,8 @@ impl Copier<'_> {
                     }
                     used.push(list);
                 }
-            } else if item.is_string()? {
-                used.push(item); // the label of a group
+            } else if item.is_string()? || item.is_name()? {
+                used.push(item); // the label of a group, or the "ON" and "OFF" of a link
             } else if item.get_dict("OCGs")?.is_some() {
                 let layers = self.used(items(&item, "OCGs")?, end)?;
                 let mut rule = self.target.new_dict()?;
@@ -568,13 +579,26 @@ fn extend(pdf: &PdfDocument, owner: &mut PdfObject, key: &str, new: Vec<PdfObjec
 }
 
 /// A link can use a name from a list of the document. The new document does not have this list.
-fn resolve_names(link: &mut PdfObject, dests: &[Option<PdfObject>], depth: usize) -> Result<()> {
+fn resolve_names(
+    pdf: &mut PdfDocument,
+    link: &mut PdfObject,
+    dests: &[Option<PdfObject>],
+    states: &mut HashMap<i32, Vec<PdfObject>>,
+    depth: usize,
+) -> Result<()> {
     let action = link.get_dict("S")?.is_some();
     for (key, _) in entries(link)?.into_iter().filter(|_| action) {
         let name = key.as_name()?;
         if !ACTION.split(' ').any(|known| known.as_bytes() == name) {
             link.dict_delete(key)?;
         }
+    }
+    if let Some(state) = link.get_dict("State")?.filter(|_| action)
+        && !states.contains_key(&state.as_indirect()?)
+    {
+        let place = pdf.add_object(&pdf.new_array()?)?;
+        states.insert(place.as_indirect()?, elements(&state)?);
+        link.dict_put("State", place)?;
     }
     let remote = is(link, "S", "GoToR")? || is(link, "S", "GoToE")?;
     let key = if action { "D" } else { "Dest" };
@@ -604,12 +628,13 @@ fn resolve_names(link: &mut PdfObject, dests: &[Option<PdfObject>], depth: usize
         next.extend(entries(&events)?.into_iter().map(|(_, action)| action));
     }
     for mut action in next.into_iter().filter(|_| depth < 10) {
-        resolve_names(&mut action, dests, depth + 1)?;
+        resolve_names(pdf, &mut action, dests, states, depth + 1)?;
     }
     Ok(())
 }
 
 /// Adds the fonts and the other resources that the form does not have.
+/// ponytail: if two forms use one name for different fonts, the first font stays. A correction must rename the second one.
 fn add_missing(old: &mut PdfObject, new: &PdfObject, groups: bool) -> Result<()> {
     for (key, value) in entries(new)? {
         match old.get_dict(key.clone())? {

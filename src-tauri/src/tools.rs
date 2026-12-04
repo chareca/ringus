@@ -112,7 +112,7 @@ pub struct Progress {
     pub total: usize,
 }
 
-const MAX_FILES: usize = 1000;
+pub const MAX_FILES: usize = 1000;
 const MAX_BYTES: u64 = 2 << 30;
 const MAX_PAGES: usize = 100_000;
 
@@ -181,18 +181,19 @@ pub fn kind(path: &Path) -> Kind {
 }
 
 fn read_kind(path: &Path) -> std::io::Result<Kind> {
-    const IMAGES: [&[u8]; 7] = [
+    const IMAGES: [&[u8]; 6] = [
         b"\xFF\xD8\xFF",
         b"\x89PNG\r\n\x1A\n",
         b"GIF87a",
         b"GIF89a",
-        b"BM",
         b"II*\0",
         b"MM\0*",
     ];
     let mut file = fs::File::open(path)?;
     let mut head = Vec::new();
     (&mut file).take(8192).read_to_end(&mut head)?;
+    // A text can also start with "BM". The size of the second header of a BMP file is less than 256.
+    let bitmap = head.starts_with(b"BM") && head.get(15..18) == Some(&[0; 3]);
     let has = |data: &[u8], text: &[u8]| data.windows(text.len()).any(|part| part == text);
 
     let document = if head.starts_with(b"PK\x03\x04") {
@@ -205,7 +206,7 @@ fn read_kind(path: &Path) -> std::io::Result<Kind> {
         has(&head, b"application/epub+zip")
             || has(&head, b"[Content_Types].xml")
             || has(&tail, b"[Content_Types].xml")
-    } else if IMAGES.iter().any(|magic| head.starts_with(magic)) {
+    } else if bitmap || IMAGES.iter().any(|magic| head.starts_with(magic)) {
         return Ok(Kind::Image);
     } else if has(&head[..head.len().min(1024)], b"%PDF-") {
         return Ok(Kind::Pdf);

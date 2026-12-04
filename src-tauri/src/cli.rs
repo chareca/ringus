@@ -119,7 +119,7 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
                 list()
             });
         }
-        let found = jobs.inspect(args.files.clone());
+        let found = jobs.inspect(args.files.clone())?;
         if args.json {
             return Ok(json!(found).to_string());
         }

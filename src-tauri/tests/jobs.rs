@@ -411,7 +411,7 @@ fn protect_and_unlock() {
         .unwrap()
         .remove(0);
     let jobs = jobs(&dir);
-    let found = jobs.inspect(vec![locked.clone()]);
+    let found = jobs.inspect(vec![locked.clone()]).unwrap();
     assert!(found.files[0].locked);
     assert_eq!(found.tools[0], "unlock");
     assert!(!found.tools.contains(&"protect") && !found.tools.contains(&"to_markdown"));
@@ -513,8 +513,12 @@ fn inspect_selects_the_tools() {
     let (a, b) = (pdf(&dir, "a.pdf", &["a"]), pdf(&dir, "b.pdf", &["b"]));
     let photo = image(&dir, "photo.png", 20);
     let jobs = jobs(&dir);
-    let find =
-        |paths: &[&String]| jobs.inspect(paths.iter().map(|path| path.to_string()).collect());
+    let find = |paths: &[&String]| {
+        let paths = paths.iter().map(|path| path.to_string()).collect();
+        jobs.inspect(paths).unwrap()
+    };
+    let many = jobs.inspect(vec![a.clone(); 1001]);
+    assert_eq!(many.err(), Some(ErrorCode::UnsupportedFile));
 
     let one = find(&[&a]).tools;
     assert!(one.contains(&"split") && one.contains(&"to_markdown"));
@@ -538,6 +542,15 @@ fn inspect_selects_the_tools() {
     let table = write(&dir, "table", "name,age\n\"Gómez, Ana\",30\n");
     assert_eq!(find(&[&table]).tools, ["to_markdown"]);
     assert_eq!(find(&[&table]).files[0].kind, Kind::Document);
+    let cars = write(&dir, "cars.csv", "BMW,price\nX1,30000\n");
+    assert_eq!(find(&[&cars]).files[0].kind, Kind::Document);
+    // One white pixel.
+    let mut bitmap =
+        b"BM\x3A\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+    bitmap.resize(54, 0);
+    bitmap.extend(b"\xFF\xFF\xFF\0");
+    let bitmap = write(&dir, "x.bmp", bitmap);
+    assert!(run(&dir, "image_to_pdf", &[&bitmap], &[]).is_ok());
 }
 
 /// A job that takes many seconds.
@@ -551,10 +564,14 @@ fn cancel_leaves_no_files() {
     let dir = folder("cancel");
     let jobs = jobs(&dir);
     let steps = Cell::new(0);
-    let result = jobs.run(slow(&dir), |_| {
+    let slow = slow(&dir);
+    let result = jobs.run(slow.clone(), |_| {
         steps.set(steps.get() + 1);
         if steps.get() == 5 {
             assert!(!is_clean(&dir));
+            // A second job with the same ID does not start, and the first one can still stop.
+            let same = job("repair", &[&slow.inputs[0]], &[]);
+            assert_eq!(jobs.run(same, |_| {}), Err(ErrorCode::InvalidOption));
             jobs.cancel("1");
         }
     });
@@ -660,6 +677,10 @@ fn command_line() {
 
 /// A program that takes the place of markitdown: it writes its arguments and its environment.
 #[cfg(unix)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no RINGUS_MARKITDOWN"
+)]
 #[test]
 fn markdown_runs_a_separate_program() {
     use std::os::unix::fs::PermissionsExt;
@@ -748,7 +769,10 @@ fn markdown_runs_a_separate_program() {
 }
 
 /// The real markitdown. build.rs looks for it.
-#[cfg_attr(not(markitdown), ignore = "run scripts/markitdown/build.sh first")]
+#[cfg_attr(
+    not(all(markitdown, debug_assertions)),
+    ignore = "run scripts/markitdown/build.sh first, and use a debug build"
+)]
 #[test]
 fn markdown_of_real_files() {
     let program = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -881,7 +905,10 @@ trailer <</Root 1 0 R>>\n",
     let mut stdin = worker.stdin.take().unwrap();
     writeln!(stdin, "{}", serde_json::to_string(&request).unwrap()).unwrap();
     let mut largest = 0;
-    while worker.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break status;
+        }
         let memory = Command::new("ps")
             .args(["-o", "rss=", "-p", &worker.id().to_string()])
             .output()
@@ -889,10 +916,15 @@ trailer <</Root 1 0 R>>\n",
         let memory = String::from_utf8(memory.stdout).unwrap();
         largest = largest.max(memory.trim().parse().unwrap_or(0));
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     drop(stdin);
+    assert!(status.success());
     assert!(largest < 400_000, "{largest} KB");
     assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 1);
+    let photo = fs::read(dir.join("out/0")).unwrap();
+    assert!(photo.starts_with(b"\xFF\xD8\xFF"));
+    let photo = mupdf::Image::from_bytes(&photo).unwrap();
+    assert_eq!(photo.to_pixmap().unwrap().width(), 3000);
 }
 
 #[test]
@@ -1039,6 +1071,184 @@ fn restrictions_without_a_password_to_open_stay() {
     }
 }
 
+#[test]
+fn a_link_that_changes_a_layer_stays() {
+    let dir = folder("layer links");
+    // Two links use the same action. No page uses the layer "other".
+    let text = fs::read_to_string(layers(&dir, "x.pdf", "")).unwrap();
+    let text = text
+        .replace("/OCGs[", "/OCGs[9 0 R ")
+        .replace("/Contents 4 0 R", "/Contents 4 0 R/Annots[10 0 R 11 0 R]")
+        .replace(
+            "trailer",
+            "8 0 obj <</S/SetOCGState/State[/OFF 6 0 R 9 0 R/ON 7 0 R]>> endobj
+9 0 obj <</Type/OCG/Name(other)>> endobj
+10 0 obj <</Type/Annot/Subtype/Link/Rect[0 0 9 9]/A 8 0 R>> endobj
+11 0 obj <</Type/Annot/Subtype/Link/Rect[9 9 20 20]/A 8 0 R>> endobj
+trailer",
+        );
+    let input = write(&dir, "x.pdf", text);
+    let file = run(&dir, "merge", &[&input, &input], &[])
+        .unwrap()
+        .remove(0);
+    assert!(!content(&file).contains("other"));
+    let pdf = PdfDocument::open(&file).unwrap();
+    let get = |owner: &mupdf::pdf::PdfObject, key: &str| owner.get_dict(key).unwrap().unwrap();
+    for page in 0..2 {
+        let page = pdf.find_page(page).unwrap();
+        let layers = get(&get(&page, "Resources"), "Properties");
+        let number = |name| get(&layers, name).as_indirect().unwrap();
+        for link in 0..2 {
+            let link = get(&page, "Annots").get_array(link).unwrap().unwrap();
+            let state = get(&get(&link, "A"), "State").resolve().unwrap().unwrap();
+            let expected = format!("[/OFF {} 0 R/ON {} 0 R]", number("A"), number("B"));
+            assert_eq!(state.to_string(), expected);
+        }
+    }
+}
+
+/// MuPDF before 1.28.5 makes keys that are not secret. This finds such a key and reads the file without the password.
+fn opens_without_the_password(path: &str) -> bool {
+    use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+    let trailer = PdfDocument::open(path).unwrap().trailer().unwrap();
+    let values = trailer.get_dict("Encrypt").unwrap().unwrap();
+    let salt = &values.get_dict("U").unwrap().unwrap().as_bytes().unwrap()[32..40];
+    let file = fs::read(path).unwrap();
+    let find = |text: &[u8]| file.windows(text.len()).position(|part| part == text);
+    let stream = &file[find(b"stream\n").unwrap() + 7..find(b"\nendstream").unwrap()];
+    (0..512).any(|seed: u64| {
+        let mut state = 0x330e | seed << 16;
+        let bytes: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(0x5_deec_e66d).wrapping_add(11);
+            (state >> 17) as u8
+        })
+        .take(10_000)
+        .collect();
+        let place = bytes.windows(8).position(|part| part == salt);
+        place.filter(|place| *place >= 32).is_some_and(|place| {
+            let key = &bytes[place - 32..place];
+            Aes256CryptFilter.decrypt(key, stream).is_ok()
+        })
+    })
+}
+
+#[test]
+fn nobody_can_calculate_the_key_of_a_new_file() {
+    use mupdf::pdf::{Encryption, PdfWriteOptions};
+    let dir = folder("key");
+    let input = pdf(&dir, "x.pdf", &["secret"]);
+    let weak = dir.join("weak.pdf").to_str().unwrap().to_owned();
+    let mut options = PdfWriteOptions::default();
+    options
+        .set_encryption(Encryption::Aes256)
+        .set_owner_password("1")
+        .set_user_password("1");
+    let document = PdfDocument::open(&input).unwrap();
+    document.save_with_options(&weak, options).unwrap();
+    assert!(opens_without_the_password(&weak));
+
+    let protected = run(&dir, "protect", &[&input], &[("new_password", "1")]).unwrap();
+    assert!(!opens_without_the_password(&protected[0]));
+    let job = Job {
+        password: Some("1".into()),
+        ..job("merge", &[&weak, &input], &[])
+    };
+    let merged = jobs(&dir).run(job, |_| {}).unwrap();
+    assert!(!opens_without_the_password(merged[0].to_str().unwrap()));
+}
+
+#[test]
+fn a_protected_file_opens_only_with_its_password() {
+    let dir = folder("passwords");
+    let input = shared(&dir, "x.pdf", true);
+    let long = "x".repeat(127);
+    let unicode = "ñandú Straße 密码 пароль";
+    for password in ["1", long.as_str(), unicode] {
+        let file = run(&dir, "protect", &[&input], &[("new_password", password)])
+            .unwrap()
+            .remove(0);
+        let mut pdf = PdfDocument::open(&file).unwrap();
+        assert!(pdf.needs_password().unwrap());
+        assert!(!pdf.authenticate("").unwrap() && !pdf.authenticate("2").unwrap());
+        assert!(pdf.authenticate(password).unwrap(), "{password}");
+        assert!(!String::from_utf8_lossy(&fs::read(&file).unwrap()).contains("hidden layer"));
+        let job = Job {
+            password: Some(password.into()),
+            ..job("unlock", &[&file], &[])
+        };
+        let open = jobs(&dir).run(job, |_| {}).unwrap().remove(0);
+        let open = open.to_str().unwrap();
+        assert_eq!(pages(open), pages(&input));
+        assert_eq!(details(open), details(&input));
+        assert!((0..3).all(|page| picture(open, page) == picture(&input, page)));
+    }
+    // Other programs can change these characters. Then the password does not open the file.
+    for password in ["½", "😀"] {
+        assert_eq!(
+            run(&dir, "protect", &[&input], &[("new_password", password)]),
+            Err(ErrorCode::InvalidOption)
+        );
+    }
+    assert!(is_clean(&dir));
+}
+
+#[test]
+fn a_long_file_is_protected_quickly() {
+    let dir = folder("long");
+    let input = pdf(&dir, "x.pdf", &["x"; 1000]);
+    let start = std::time::Instant::now();
+    let file = run(&dir, "protect", &[&input], &[("new_password", "1")]).unwrap();
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(
+        jobs(&dir).page_count(file[0].clone(), Some("1".into())),
+        Ok(1000)
+    );
+}
+
+#[test]
+fn merge_and_protect_keep_the_restrictions() {
+    use mupdf::pdf::{Encryption, PdfWriteOptions, Permission};
+    let dir = folder("merge restrictions");
+    let plain = pdf(&dir, "plain.pdf", &["uno"]);
+    let restricted = |name: &str, password: &str, permissions| {
+        let path = dir.join(name).to_str().unwrap().to_owned();
+        let mut options = PdfWriteOptions::default();
+        options
+            .set_encryption(Encryption::Aes256)
+            .set_owner_password("owner")
+            .set_user_password(password)
+            .set_permissions(permissions);
+        let pdf = PdfDocument::open(&plain).unwrap();
+        pdf.save_with_options(&path, options).unwrap();
+        path
+    };
+    let copy = restricted("copy.pdf", "", Permission::PRINT | Permission::COPY);
+    let edit = restricted("edit.pdf", "", Permission::PRINT | Permission::MODIFY);
+    let locked = restricted("locked.pdf", "1", Permission::PRINT | Permission::COPY);
+    let open = restricted("open.pdf", "1", Permission::all());
+    let merge = |inputs: &[&String]| {
+        let job = Job {
+            password: Some("1".into()),
+            ..job("merge", inputs, &[])
+        };
+        let file = jobs(&dir).run(job, |_| {}).unwrap().remove(0);
+        let mut pdf = PdfDocument::open(file.to_str().unwrap()).unwrap();
+        let locked = pdf.needs_password().unwrap();
+        assert!(!locked || pdf.authenticate("1").unwrap());
+        (locked, pdf.permissions().bits())
+    };
+    let (print, all) = (Permission::PRINT.bits(), Permission::all().bits());
+    assert_eq!(merge(&[&plain, &copy, &edit]), (false, print));
+    assert_eq!(merge(&[&locked, &edit, &plain]), (true, print));
+    assert_eq!(merge(&[&open, &plain]), (true, all));
+    assert_eq!(merge(&[&plain, &plain]), (false, all));
+
+    let file = run(&dir, "protect", &[&copy], &[("new_password", "2")]).unwrap();
+    let mut pdf = PdfDocument::open(&file[0]).unwrap();
+    assert!(pdf.needs_password().unwrap() && pdf.authenticate("2").unwrap());
+    assert!(!pdf.permissions().contains(Permission::MODIFY));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_private_input_gives_a_private_result() {
@@ -1046,7 +1256,11 @@ fn a_private_input_gives_a_private_result() {
     let dir = folder("mode");
     let (a, b) = (pdf(&dir, "a.pdf", &["a"]), pdf(&dir, "b.pdf", &["b"]));
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
+    let normal = mode(Path::new(&a));
+    let set =
+        |path: &str, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    set(&a, 0o644);
+    set(&b, 0o640); // the group bits can be the mask of an ACL
     let jobs = jobs(&dir);
     let temporary = Cell::new(0);
     let files = jobs.run(job("merge", &[&a, &b], &[]), |_| {
@@ -1064,7 +1278,7 @@ fn a_private_input_gives_a_private_result() {
     });
     assert_eq!((mode(&files.unwrap()[0]), temporary.get()), (0o600, 0o700));
     let file = run(&dir, "rotate", &[&a], &[]).unwrap().remove(0);
-    assert_eq!(mode(Path::new(&file)), mode(Path::new(&a)));
+    assert_eq!(mode(Path::new(&file)), normal);
 }
 
 #[test]
@@ -1278,33 +1492,6 @@ fn nothing_of_a_removed_page_stays() {
     }
 }
 
-/// A group that is not the group of the input cannot read the result.
-#[cfg(unix)]
-#[test]
-fn a_different_group_cannot_read_the_result() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let dir = folder("group");
-    let input = pdf(&dir, "x.pdf", &["x"]);
-    let groups = Command::new("id").arg("-G").output().unwrap();
-    let groups = String::from_utf8(groups.stdout).unwrap();
-    let own = fs::metadata(&input).unwrap().gid().to_string();
-    let Some(other) = groups.split_whitespace().find(|group| **group != own) else {
-        eprintln!("not examined: this user has only one group");
-        return;
-    };
-    assert!(
-        Command::new("chgrp")
-            .args([other, &input])
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::set_permissions(&input, fs::Permissions::from_mode(0o666)).unwrap();
-    let file = run(&dir, "rotate", &[&input], &[]).unwrap().remove(0);
-    // The usual umask is 022.
-    assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o604);
-}
-
 #[test]
 fn the_log_shows_a_failure_of_a_preview() {
     let dir = folder("preview log");
@@ -1332,6 +1519,10 @@ fn the_log_shows_a_failure_of_a_preview() {
 
 /// The time limit depends on the size of the document. The program of this test needs 3 seconds.
 #[cfg(unix)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no RINGUS_MARKITDOWN"
+)]
 #[test]
 fn a_large_document_gets_more_time() {
     let dir = folder("time");
