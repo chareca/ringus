@@ -84,7 +84,7 @@ legend { padding: 0; }
 .drop p { max-width: 100%; text-wrap: balance; overflow-wrap: anywhere; }
 .only-read { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
-#notice { position: fixed; z-index: 2; bottom: 20px; left: 50%; translate: -50%; max-width: calc(100vw - 32px); padding: 12px 18px; background: var(--text); color: var(--background); }
+#notice { width: max-content; position: fixed; z-index: 2; top: 12px; pointer-events: none; /* It must not stop a click. */ left: 50%; translate: -50%; max-width: calc(100vw - 32px); padding: 12px 18px; background: var(--text); color: var(--background); }
 #notice:empty { display: none; }
 
 /* Pixel icons, with the same squares as the titles. A shape, not an image: the CSP blocks data: images. */

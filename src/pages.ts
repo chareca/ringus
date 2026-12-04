@@ -5,12 +5,12 @@ export type Page = { page: number; rotation?: number; start?: boolean };
 export function parsePages(text: string, last = 99_999): Page[] | null {
   const pages: Page[] = [];
   for (const part of text.split(",")) {
-    const match = /^\s*(\d{1,5})\s*(?:-\s*(\d{1,5})\s*)?$/.exec(part);
+    const match = /^\s*(\d{1,5})\s*(?:-\s*(\d{1,5})\s*)?(?:@(90|180|270)\s*)?$/.exec(part);
     if (!match) return null;
     const from = Number(match[1]);
     const to = Number(match[2] ?? from);
     if (from < 1 || to < from || to > last) return null;
-    for (let page = from; page <= to; page++) pages.push({ page, start: page === from });
+    for (let page = from; page <= to; page++) pages.push({ page, start: page === from, rotation: Number(match[3] ?? 0) });
   }
   return pages;
 }
@@ -23,6 +23,17 @@ export function formatPages(pages: Page[]): string {
     else runs.push({ from: page, to: page, rotation });
   }
   return runs.map((r) => (r.rotation ? `${r.from}@${r.rotation}` : r.from === r.to ? `${r.from}` : `${r.from}-${r.to}`)).join(",");
+}
+
+/** All the pages of the document, in the order of the list. A page that is not in the list follows the page before it. */
+export function arrangement(text: string, count: number): (Page & { on: boolean })[] {
+  const listed = parsePages(text, count);
+  const cards = (listed ?? []).map(({ page, rotation }) => ({ page, rotation, on: true }));
+  for (let page = 1; page <= count; page++) {
+    if (cards.some((card) => card.page === page)) continue;
+    cards.splice(cards.findIndex((card) => card.page === page - 1) + 1, 0, { page, rotation: 0, on: !listed });
+  }
+  return cards;
 }
 
 /** Adds the page at its place in the document order, or removes it. */

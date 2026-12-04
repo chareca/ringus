@@ -15,7 +15,9 @@ let busy = false;
 /** The files of the inspection that is open now. */
 let asked: string[] | undefined;
 /** Files that arrived during a task. They open after it. */
-let later: string[] = [];
+const later: string[] = [];
+/** The window shows a result. The next files do not go with the old ones. */
+let finished = false;
 let draw = () => {};
 
 /** Draws a state. A change of the language draws it again. */
@@ -41,26 +43,30 @@ function show(big: boolean, center: Node[], ...below: Node[]) {
 function empty() {
   found = { files: [], tools: [] };
   asked = undefined;
+  finished = false;
   state(() => show(true, [h("h1", { className: "big" }, t("home.drop")), button(t("home.choose"), async () => inspect(await backend.pickFiles()), "cta")]));
   void inspect(later.splice(0));
 }
 
+function wait(files: string[]) {
+  later.push(...files);
+  notice.textContent = t("handoff.wait");
+}
+
 async function inspect(added: string[]) {
-  if (busy || !added.length) return;
+  if (!added.length) return;
+  if (busy) return wait(added);
   notice.textContent = t("mini.looking");
-  const request = (asked = [...new Set([...(asked ?? paths()), ...added])]);
+  const request = (asked = [...new Set([...(asked ?? (finished ? [] : paths())), ...added])]);
   const result = await backend.inspect(request).catch((error: unknown) => {
     if (asked === request) asked = undefined;
     throw error;
   });
   if (asked !== request) return; // There are newer files.
   asked = undefined;
-  if (busy) {
-    later = request.filter((path) => !paths().includes(path));
-    notice.textContent = t("handoff.wait");
-    return;
-  }
+  if (busy) return wait(request.filter((path) => !paths().includes(path)));
   found = result;
+  finished = false;
   const fitting = found.tools.flatMap((id) => tools.find((tool) => tool.id === id) ?? []);
   if (!fitting.length) {
     return state(() => show(true, [h("p", {}, describe(found.files)), h("p", {}, whyNot(found.files)), button(t("mini.new"), empty, "link")]));
@@ -101,6 +107,7 @@ async function use(tool: Tool) {
   const job = start({ tool, files: paths(), options: defaults(tool), progress });
   const { outputs, failures } = await job.done;
   busy = false;
+  finished = true;
 
   const [failure] = failures;
   const title = !failure ? "title" : outputs.length ? "partial" : failure.code === "cancelled" ? "cancelled" : "failed";
@@ -109,7 +116,7 @@ async function use(tool: Tool) {
     show(false, [h("h1", { className: "big" }, t(`done.${title}`)), ...(outputs.length ? [result] : [])],
       ...(outputs.length ? [button(t("done.reveal"), () => void backend.reveal(outputs), "cta")] : []),
       ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), button(t("mini.main"), () => void handoff(tool.id), "secondary")] : []),
-      button(t("mini.new"), empty, outputs.length || failure ? "link" : "cta"));
+      button(t(later.length ? "handoff.open" : "mini.new"), empty, outputs.length || failure ? "link" : "cta"));
   });
 }
 

@@ -3,7 +3,7 @@
 // "tarde" has a slow inspection, and "hojas" a slow page count.
 // "sinprograma" does not find markitdown.
 import type { Backend } from "./backend";
-import type { ErrorCode, FileInfo, Option, Tool } from "./contract";
+import type { ErrorCode, FileInfo, Handoff, Option, Tool } from "./contract";
 
 const choice = (id: string, ...choices: string[]): Option => ({ id, kind: "choice", choices, required: false });
 const pages = (required = false): Option => ({ id: "pages", kind: "pages", required });
@@ -40,17 +40,28 @@ function info(path: string): FileInfo {
   return { path, kind: type === "pdf" ? "pdf" : ["jpg", "png"].includes(type) ? "image" : ["docx", "xlsx", "html"].includes(type) ? "document" : "unsupported", locked: path.includes("protegido") };
 }
 
-/** An approximation of the rules of Rust. */
-function fitting(files: FileInfo[]): string[] {
-  const all = (kind: string) => files.every((file) => file.kind === kind);
-  if (files.some((file) => file.kind === "unsupported")) return [];
-  if (files.some((file) => file.locked)) return files.every((file) => file.locked) ? ["unlock"] : [];
-  if (all("image")) return files.length > 1 ? ["image_to_pdf", "merge"] : ["image_to_pdf"];
-  if (files.some((file) => file.kind === "document")) return files.some((file) => file.kind === "image") ? [] : ["to_markdown"];
-  if (!all("pdf")) return ["merge"];
-  const many = ["compress", "pdf_to_image", "rotate", "split", "protect", "to_markdown", "repair"];
-  return files.length > 1 ? ["merge", ...many] : ["compress", "organize", "split", "extract", "remove", "pdf_to_image", "rotate", "protect", "to_markdown", "repair"];
-}
+/** The rules of src-tauri/src/tools.rs, in the same order. */
+const RULES: { id: string; kinds?: FileInfo["kind"][]; locked?: boolean; min?: number; max?: number }[] = [
+  { id: "unlock", locked: true },
+  { id: "image_to_pdf", kinds: ["image"] },
+  { id: "merge", kinds: ["pdf", "image"], min: 2 },
+  { id: "compress" },
+  { id: "split" },
+  { id: "organize", max: 1 },
+  { id: "to_markdown", kinds: ["pdf", "document"], locked: false },
+  { id: "pdf_to_image" },
+  { id: "rotate" },
+  { id: "extract", max: 1 },
+  { id: "remove", max: 1 },
+  { id: "protect", locked: false },
+  { id: "repair" },
+];
+const fitting = (files: FileInfo[]) =>
+  RULES.filter(({ kinds = ["pdf"], locked, min = 1, max = Infinity }) =>
+    files.length >= min && files.length <= max && files.every((file) => kinds.includes(file.kind) && (locked ?? file.locked) === file.locked),
+  ).map((rule) => rule.id);
+
+const handoffs = (): Handoff[] => JSON.parse(localStorage.getItem("handoff") ?? "[]");
 
 export const mock: Backend = {
   listTools: async () => tools,
@@ -60,15 +71,15 @@ export const mock: Backend = {
     return { files, tools: files.length ? fitting(files) : [] };
   },
   // The two windows are two pages of the same browser.
-  openMain: async (handoff) => localStorage.setItem("handoff", JSON.stringify(handoff)),
+  openMain: async (handoff) => localStorage.setItem("handoff", JSON.stringify([...handoffs(), handoff])),
   setBusy: async (busy, failed) => console.info("set_busy", busy, failed),
   async takeHandoff() {
-    const handoff = localStorage.getItem("handoff");
-    localStorage.removeItem("handoff");
-    return handoff && JSON.parse(handoff);
+    const [first = null, ...rest] = handoffs();
+    localStorage.setItem("handoff", JSON.stringify(rest));
+    return first;
   },
   async onHandoff(receive) {
-    addEventListener("storage", (event) => event.key === "handoff" && event.newValue && receive());
+    addEventListener("storage", (event) => event.key === "handoff" && receive());
   },
   async run(job, onProgress) {
     const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);

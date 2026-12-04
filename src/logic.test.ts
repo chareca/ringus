@@ -4,17 +4,24 @@ import { version } from "../package.json";
 import en from "./en.json";
 import es from "./es.json";
 import { tools } from "./mock";
-import { formatPages, parsePages, togglePage } from "./pages";
+import { arrangement, formatPages, parsePages, togglePage } from "./pages";
 import { createFire } from "./fire";
 import { shorten } from "./dom";
 
 test("a page list keeps its order and its parts", () => {
   for (const list of ["1-3,5", "5,1-2", "1-3,4-10", "7"]) expect(formatPages(parsePages(list, 10)!)).toBe(list);
-  for (const bad of ["", "0", "3-1", "11", "1,,2", "a", "5@90"]) expect(parsePages(bad, 10)).toBeNull();
+  for (const bad of ["", "0", "3-1", "11", "1,,2", "a", "5@45"]) expect(parsePages(bad, 10)).toBeNull();
 });
 
 test("a rotated page is a part of its own", () => {
   expect(formatPages([{ page: 1 }, { page: 2 }, { page: 3, rotation: 90 }, { page: 4 }])).toBe("1-2,3@90,4");
+});
+
+test("the cards of the grid keep the order, the rotation and the removed pages", () => {
+  const show = (text: string) => arrangement(text, 5).map(({ page, rotation, on }) => `${on ? "" : "-"}${page}${rotation ? `@${rotation}` : ""}`).join(" ");
+  expect(show("")).toBe("1 2 3 4 5");
+  expect(show("2,1,3@90,5")).toBe("2 1 3@90 -4 5");
+  expect(show("3")).toBe("-1 -2 3 -4 -5");
 });
 
 test("toggle adds a page in the document order and removes it again", () => {

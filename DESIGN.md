@@ -39,7 +39,7 @@ A desktop app for PDF files, for persons without technical knowledge. The ring i
 
 ## Layout
 - The ring and the two columns of families are in the vertical center of the window. The header and the footer do not move them.
-- macOS: the window has no title bar. Keep the top left free for the three buttons of the window.
+- macOS: the window has no title bar. The three buttons of the window are at the top left, and the name Ringus is next to them.
 - A tool has its files and pages on the left, and its options on the right. Below 760 px, there is one column.
 - The mini window is 360 × 440 px. The best tool is the largest button.
 - The design sizes are 1100 × 720 and 800 × 600. The layout must work from 320 px.

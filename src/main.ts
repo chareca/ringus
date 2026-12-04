@@ -1,6 +1,6 @@
 import "./style.css";
 import { backend } from "./backend";
-import type { ErrorCode, Family, Inspection, Option, Tool } from "./contract";
+import type { ErrorCode, Family, Handoff, Inspection, Option, Tool } from "./contract";
 import { field, h, icon } from "./dom";
 import { pageGrid } from "./grid";
 import { t } from "./i18n";
@@ -54,18 +54,17 @@ function showTool(next: Tool | undefined) {
 
 /** The inspection that is open now, with the files that it will show. */
 let asked: { paths: string[] } | undefined;
-/** Files that arrived during a task or a password dialog. They open after it. */
-const later: (() => Promise<void>)[] = [];
+/** Files that the user dropped during a task or a password dialog. They open after it. */
+const dropped: string[] = [];
+/** The mini window sent files during a task. Rust keeps them. */
+let handed = false;
 
 const busy = () => screen === "running" || document.querySelector("dialog.password") !== null;
 
-function wait(task: () => Promise<void>) {
-  later.push(task);
+function wait(paths: string[] = []) {
+  if (paths.length) dropped.push(...paths);
+  else handed = true;
   notice.textContent = t("handoff.wait");
-}
-
-async function resume() {
-  if (!busy()) for (const task of later.splice(0)) await task();
 }
 
 async function setFiles(paths: string[], next: Tool | undefined) {
@@ -83,7 +82,7 @@ async function setFiles(paths: string[], next: Tool | undefined) {
   asked = undefined;
   if (busy()) {
     const fresh = unique.filter((path) => !files.includes(path));
-    if (fresh.length) wait(() => addFiles(fresh));
+    if (fresh.length) wait(fresh);
     return;
   }
   if (unique.join("\n") !== files.join("\n")) delete values.pages;
@@ -94,7 +93,8 @@ async function setFiles(paths: string[], next: Tool | undefined) {
 }
 
 async function addFiles(paths: string[]) {
-  if (busy() || !paths.length) return;
+  if (!paths.length) return;
+  if (busy()) return wait(paths);
   if (screen === "result" && !asked) await setFiles(paths, undefined);
   else await setFiles([...(asked?.paths ?? files), ...paths], screen === "result" ? undefined : tool);
 }
@@ -107,11 +107,16 @@ async function startAgain() {
   await resume();
 }
 
-/** The mini window sent files. */
-async function receive() {
-  if (busy()) return wait(receive);
-  const handoff = await backend.takeHandoff();
-  if (handoff?.paths.length) await setFiles(handoff.paths, tools.find((item) => item.id === handoff.tool));
+/** Opens the files that wait: from the mini window, and from a drop during a task. */
+async function resume() {
+  if (busy()) return;
+  handed = false;
+  const own = dropped.splice(0);
+  const handoffs: Handoff[] = [];
+  for (let next; (next = await backend.takeHandoff()); ) if (next.paths.length) handoffs.push(next);
+  if (!handoffs.length) return addFiles(own);
+  const only = handoffs.length === 1 && !own.length ? tools.find((item) => item.id === handoffs[0]!.tool) : undefined;
+  await setFiles([...own, ...handoffs.flatMap((handoff) => handoff.paths)], only);
 }
 
 // Home
@@ -244,7 +249,7 @@ function toolScreen(current: Tool) {
     if (file && files.length === 1 && fits) {
       const loading = h("p", { className: "hint", role: "status" }, t("grid.loading"));
       work.append(loading);
-      withPassword([file], (password) => backend.pageCount(file, password)).then(
+      withPassword([file], (password) => backend.pageCount(file, password), () => loading.isConnected).then(
         (pages) => {
           if (!loading.isConnected) return; // The user left this screen.
           count = pages;
@@ -301,14 +306,15 @@ function showPassword(input: HTMLInputElement) {
   return h("label", { className: "show" }, h("input", { type: "checkbox", onchange: () => (input.type = input.type === "password" ? "text" : "password") }), t("show"));
 }
 
-/** Runs the call. If the files need a password, asks the user and runs it again. */
-async function withPassword<T>(group: string[], call: (password?: string) => Promise<T>): Promise<T> {
+/** Runs the call. If the files need a password, asks the user and runs it again. open: the screen of the call is still open. */
+async function withPassword<T>(group: string[], call: (password?: string) => Promise<T>, open = () => true): Promise<T> {
   let password = group.map((file) => passwords.get(file)).find(Boolean);
   for (;;) {
     try {
       return await call(password);
     } catch (error) {
       if (error !== "password_required" && error !== "wrong_password") throw error;
+      if (!open()) throw error;
       password = await askPassword(group, error === "wrong_password");
       if (!password) throw error;
       for (const file of group) passwords.set(file, password);
@@ -371,10 +377,8 @@ async function run(current: Tool, inputs: string[], outputDir?: string) {
   });
   const { outputs, failures } = await job.done;
   resultScreen(current, outputs, failures);
-  if (!later.length) return;
   // The user closed the password dialog: there is no result to read.
-  if (!outputs.length && failures.every(({ code }) => code === "password_required" || code === "wrong_password")) await resume();
-  else notice.textContent = t("handoff.wait");
+  if ((handed || dropped.length) && !outputs.length && failures.every(({ code }) => code === "password_required" || code === "wrong_password")) await resume();
 }
 
 // Result
@@ -410,7 +414,7 @@ function resultScreen(current: Tool, outputs: string[], failures: Failure[], ope
           h("ul", {}, ...failed.map((file) => h("li", { title: file }, name(file)))),
           button(t(`next.${key}`), () => void next(code, failed), outputs.length || i ? "secondary" : "cta"));
       }),
-      button(t("done.again"), () => void startAgain(), "link")));
+      button(t(handed || dropped.length ? "handoff.open" : "done.again"), () => void startAgain(), "link")));
   ring.light();
 }
 
@@ -429,10 +433,10 @@ await backend.onFiles((active) => {
   document.body.classList.toggle("over", active);
   ring.rouse(active);
 }, (paths) => void addFiles(paths));
-await backend.onHandoff(() => void receive());
+await backend.onHandoff(() => (busy() ? wait() : void resume()));
 tools = await backend.listTools().catch((error: unknown) => {
   app.textContent = t(`error.${toCode(error)}`);
   throw error;
 });
 homeScreen();
-await receive();
+await resume();

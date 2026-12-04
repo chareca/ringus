@@ -33,7 +33,8 @@ export type FileInfo = {
  * What the app can do with these files. Rust decides: the frontend has no rules of its own.
  * `tools` has the IDs of the tools that fit the type, the number and the state of ALL the files.
  * The most probable tool is the first one. Examples: 2 PDF files: merge. 25 images: image_to_pdf.
- * 1 PDF file: no merge. A locked PDF file: unlock. An unsupported file: an empty list.
+ * 1 PDF file: no merge. A locked PDF file: unlock is the first tool, and the other tools also
+ * work with the password (not protect and to_markdown). An unsupported file: an empty list.
  */
 export type Inspection = { files: FileInfo[]; tools: string[] };
 

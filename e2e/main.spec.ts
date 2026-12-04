@@ -26,11 +26,13 @@ const drag = (page: Page, type: string, ...names: string[]) =>
     document.body.dispatchEvent(new DragEvent(event as string, { dataTransfer, bubbles: true, cancelable: true }));
   }, [type, names] as const);
 
-test("a locked file: only unlock is active, then the password and the new file", async ({ page, axe }) => {
+test("a locked file: unlock is the first tool, then the password and the new file", async ({ page, axe }) => {
   await page.goto("/");
   await axe();
   await choose(page, "protegido.pdf");
-  await expect(page.locator(".pick:enabled")).toHaveText(["Desbloquear PDF"]);
+  await expect(page.locator(".pick.first")).toHaveText("Desbloquear PDF");
+  await expect(page.getByRole("button", { name: "Ordenar páginas" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Proteger PDF" })).toBeDisabled();
   await axe();
   await page.locator(".drop .cta").click();
   await page.locator("form .cta").click();
@@ -157,7 +159,7 @@ test("files that arrive close the settings", async ({ page }) => {
   await expect(page.locator(".drop .cta")).toHaveText("Comprimir PDF");
 });
 
-for (const [width, height] of [[1000, 730], [1400, 900], [800, 600]] as const) {
+for (const [width, height] of [[1000, 730], [1100, 720], [1400, 900], [800, 600]] as const) {
   test(`the ring and the columns are in the center of the window: ${width} x ${height}`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await page.goto("/");
@@ -237,7 +239,7 @@ for (const path of ["/", "/mini.html"]) {
     await page.waitForTimeout(1000);
     await expect(page.getByRole("progressbar")).toBeVisible();
     await page.getByRole("button", { name: "Cancelar" }).click();
-    await page.getByRole("button", { name: path === "/" ? "Empezar de nuevo" : "Otros archivos" }).click();
+    await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
     await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
   });
 }
@@ -257,9 +259,77 @@ for (const [answer, name] of [["Cancelar", "when the dialog closes"], ["Abrir", 
     await page.locator("dialog").getByRole("button", { name: answer }).click();
     if (answer === "Abrir") {
       await expect(page.getByText("protegido-unlock.pdf")).toBeVisible();
-      await expect(page.getByText("Llegaron archivos nuevos")).toBeVisible();
-      await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+      await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
     }
     await expect(page.getByRole("heading", { name: "Extraer páginas" })).toBeVisible();
   });
 }
+
+test("the arranged pages stay after a cancel", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "lento.pdf");
+  await page.getByRole("button", { name: "Ordenar páginas" }).click();
+  await page.getByRole("button", { name: "Mover la página 1 hacia adelante" }).click();
+  await page.getByRole("button", { name: "Rotar la página 3" }).click();
+  await page.getByRole("button", { name: "Página 5", exact: true }).click();
+  await page.locator("form .cta").click();
+  await page.getByRole("button", { name: "Cancelar" }).click();
+  await page.getByRole("button", { name: "Volver a las opciones" }).click();
+  await expect(page.getByText("11 de 12 páginas")).toBeVisible();
+  await expect(page.locator(".thumb").first()).toHaveAccessibleName("Página 2");
+  await expect(page.locator(".thumb").nth(2).locator("img")).toHaveAttribute("data-rotation", "90");
+  await expect(page.locator(".thumb").nth(4)).toHaveAccessibleName("Página 5");
+  await expect(page.locator(".thumb").nth(4)).toHaveAttribute("aria-pressed", "false");
+});
+
+for (const path of ["/", "/mini.html"]) {
+  test(`${path}: files that the user drops during a task open after it`, async ({ page }) => {
+    await page.goto(path);
+    await choose(page, "lento.pdf");
+    await page.locator(path === "/" ? ".drop .cta" : ".tools .cta").click();
+    if (path === "/") await page.locator("form .cta").click();
+    await expect(page.getByRole("progressbar")).toBeVisible();
+    await drag(page, "drop", "b.pdf");
+    await drag(page, "drop", "c.pdf");
+    await expect(page.getByText("Llegaron archivos nuevos")).toBeVisible();
+    await page.getByRole("button", { name: "Cancelar" }).click(); // The notice does not cover the button.
+    await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
+    await expect(page.locator(".drop").getByText("2 PDF")).toBeVisible();
+  });
+}
+
+test("two handoffs and a drop during a task are all kept", async ({ page, context }) => {
+  const mini = await context.newPage();
+  await mini.goto("/mini.html");
+  await page.goto("/");
+  await choose(page, "lento.pdf");
+  await page.locator(".drop .cta").click();
+  await page.locator("form .cta").click();
+  for (const name of ["a.pdf", "b.pdf"]) {
+    await choose(mini, name);
+    await mini.getByRole("button", { name: "Extraer páginas" }).click();
+    await expect(mini.getByRole("heading", { name: "Soltá tus archivos" })).toBeVisible();
+  }
+  await drag(page, "drop", "c.pdf");
+  await page.getByRole("button", { name: "Cancelar" }).click();
+  await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
+  await expect(page.locator(".drop").getByText("3 PDF")).toBeVisible();
+});
+
+test("a late page count does not ask for a password on a different screen", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "hojas-protegido.pdf");
+  await page.getByRole("button", { name: "Ordenar páginas" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.waitForTimeout(900);
+  await expect(page.locator("dialog")).toHaveCount(0);
+});
+
+test("the mini window: a drop after a result does not add the old files", async ({ page }) => {
+  await page.goto("/mini.html");
+  await choose(page, "a.pdf");
+  await page.locator(".tools .cta").click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await drag(page, "drop", "b.pdf");
+  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
+});

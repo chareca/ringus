@@ -1,6 +1,6 @@
 import { h, icon } from "./dom";
 import { t } from "./i18n";
-import { formatPages, parsePages, togglePage, type Page } from "./pages";
+import { arrangement, formatPages, parsePages, togglePage, type Page } from "./pages";
 
 type Grid = {
   count: number;
@@ -50,7 +50,7 @@ export function pageGrid({ count, arrange, value, preview, change }: Grid) {
   const moved = (card: Element) =>
     update(t("grid.moved", { page: cards.get(card)!.page, position: [...list.children].indexOf(card) + 1 }));
 
-  for (let page = 1; page <= count; page++) {
+  for (const { page, rotation = 0, on } of arrangement(arrange ? value : "", count)) {
     const img = h("img", { alt: "", draggable: false });
     const thumb = h("button", { type: "button", className: "thumb", "aria-label": t("grid.page", { page }) }, h("span", { className: "sheet" }, img), h("span", {}, String(page)));
     const action = (name: string, image: string, onclick: (event: Event) => void) =>
@@ -58,8 +58,8 @@ export function pageGrid({ count, arrange, value, preview, change }: Grid) {
     const card = h("div", { className: "page" }, thumb);
     const state = {
       page,
-      rotation: 0,
-      on: arrange,
+      rotation,
+      on,
       draw() {
         thumb.setAttribute("aria-pressed", String(state.on));
         img.dataset.rotation = String(state.rotation);
