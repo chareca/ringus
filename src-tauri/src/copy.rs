@@ -181,6 +181,22 @@ impl Source {
         Ok(())
     }
 
+    /// Copies the data of the full document. Only for a new document with all the pages: the data can show a removed page.
+    pub fn copy_details(&self, target: &PdfDocument) -> Result<()> {
+        self.copy_files(target)?;
+        if let Some(info) = self.pdf.trailer()?.get_dict("Info")? {
+            let info = target.graft_object(&info)?;
+            target.trailer()?.dict_put("Info", info)?;
+        }
+        for key in ["Lang", "ViewerPreferences"] {
+            if let Some(value) = self.catalog.get_dict(key)? {
+                let value = target.graft_object(&value)?;
+                target.catalog()?.dict_put(key, value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copies the color profile that the pages use.
     pub fn copy_colors(&self, target: &PdfDocument) -> Result<()> {
         if let Some(colors) = self.catalog.get_dict("OutputIntents")? {

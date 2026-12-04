@@ -1232,9 +1232,21 @@ fn picture(path: &str, page: i32) -> Vec<u8> {
 
 #[test]
 fn nothing_of_a_removed_page_stays() {
+    use mupdf::pdf::{Encryption, PdfWriteOptions};
     let dir = folder("shared");
-    for inherited in [true, false] {
-        let input = shared(&dir, "x.pdf", inherited);
+    for (inherited, restricted) in [(true, false), (false, false), (true, true)] {
+        let mut input = shared(&dir, "x.pdf", inherited);
+        if restricted {
+            // The new document then starts from the encryption of the input.
+            let mut options = PdfWriteOptions::default();
+            options
+                .set_encryption(Encryption::Aes256)
+                .set_owner_password("owner");
+            let path = dir.join("restricted.pdf").to_str().unwrap().to_owned();
+            let pdf = PdfDocument::open(&input).unwrap();
+            pdf.save_with_options(&path, options).unwrap();
+            input = path;
+        }
         assert!(content(&input).matches("hidden").count() > 15);
         let expected = [picture(&input, 0), picture(&input, 2)];
         assert!(expected[0].iter().any(|value| *value != 255) && expected[0] != expected[1]);
@@ -1522,6 +1534,36 @@ fn hidden_layers_stay_hidden_in_a_part_of_a_file() {
 }
 
 /// Example: an invoice with its XML file.
+#[test]
+fn a_new_order_keeps_the_attachments_and_the_title() {
+    let dir = folder("order");
+    let mut document = PdfDocument::open(&pdf(&dir, "plain.pdf", &["one", "two"])).unwrap();
+    let options = mupdf::pdf::EmbeddedFileOptions::new("invoice.xml");
+    document
+        .add_embedded_file("invoice", b"<total>9</total>", options)
+        .unwrap();
+    let info = document
+        .new_object_from_str("<</Title(My invoice)>>")
+        .unwrap();
+    let info = document.add_object(&info).unwrap();
+    document.trailer().unwrap().dict_put("Info", info).unwrap();
+    let language = document.new_string("es").unwrap();
+    let mut catalog = document.catalog().unwrap();
+    catalog.dict_put("Lang", language).unwrap();
+    let input = dir.join("x.pdf").to_str().unwrap().to_owned();
+    document.save(&input).unwrap();
+
+    for (tool, pages, stays) in [("organize", "2,1@90", true), ("extract", "2", false)] {
+        let file = run(&dir, tool, &[&input], &[("pages", pages)]).unwrap();
+        let file = PdfDocument::open(&file[0]).unwrap();
+        let title = file.metadata(mupdf::MetadataName::Title);
+        assert_eq!(title.is_ok_and(|title| title == "My invoice"), stays);
+        assert_eq!(file.embedded_files().unwrap().len(), stays as usize);
+        let language = file.catalog().unwrap().get_dict("Lang").unwrap();
+        assert_eq!(language.is_some(), stays);
+    }
+}
+
 #[test]
 fn merge_keeps_the_attachments() {
     let dir = folder("attachments");

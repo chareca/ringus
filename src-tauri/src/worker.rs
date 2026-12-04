@@ -575,9 +575,8 @@ impl Run<'_> {
                 }
                 let empty = empty(&pdf, input, job.password.as_deref())?;
                 let mut source = Source::new(pdf)?;
-                let total = parts.len();
                 for (part, pages) in parts.iter().enumerate() {
-                    self.step(index, part as f32 / total as f32);
+                    self.step(index, part as f32 / parts.len() as f32);
                     let mut pdf = match &empty {
                         Some(empty) => PdfDocument::from_copied_bytes(empty)?,
                         None => PdfDocument::new(),
@@ -587,6 +586,10 @@ impl Run<'_> {
                     }
                     let outlines = source.copy(&mut pdf, pages)?;
                     source.copy_colors(&pdf)?;
+                    let numbers: HashSet<_> = pages.iter().map(|page| page.number).collect();
+                    if numbers.len() == total {
+                        source.copy_details(&pdf)?;
+                    }
                     if count(&pdf)? != pages.len() {
                         return Err(Failure::new(ErrorCode::Internal, "number of pages"));
                     }
