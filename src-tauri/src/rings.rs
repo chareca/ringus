@@ -1,7 +1,7 @@
 //! The rings of the user: one JSON file in the configuration folder of the app.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::PathBuf,
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     jobs::Jobs,
-    tools::{ErrorCode, Failure, Ring, Step},
+    tools::{ErrorCode, Failure, Ring, Step, command_from},
 };
 
 const VERSION: u32 = 1;
@@ -44,6 +44,16 @@ impl Jobs {
                 other.id != ring.id && other.name.to_lowercase() == ring.name.to_lowercase()
             };
             if rings.iter().any(same) {
+                return Err(ErrorCode::InvalidOption);
+            }
+            let used: HashSet<_> = rings
+                .iter()
+                .filter(|other| other.id != ring.id)
+                .map(|other| other.command.clone())
+                .collect();
+            if ring.command.is_empty() {
+                ring.command = command_from(&ring.name, &used);
+            } else if used.contains(&ring.command) {
                 return Err(ErrorCode::InvalidOption);
             }
             if ring.id.is_empty() {
@@ -151,17 +161,26 @@ impl Jobs {
         };
         // A person can change the file. A ring that is not valid does not go to the app,
         // and the next change keeps a backup of the file.
-        let mut ids = std::collections::HashSet::new();
-        let valid =
-            |ring: &Ring| valid_id(&ring.id) && ring.check().is_ok() && ids.insert(ring.id.clone());
+        let (mut ids, mut used) = (HashSet::new(), HashSet::new());
+        let valid = |ring: &Ring| {
+            valid_id(&ring.id)
+                && ring.check().is_ok()
+                && ids.insert(ring.id.clone())
+                && (ring.command.is_empty() || used.insert(ring.command.clone()))
+        };
         let all = saved.rings.len();
-        let rings: Vec<_> = saved
+        let mut rings: Vec<_> = saved
             .rings
             .into_iter()
             .filter(valid)
             .take(MAX_RINGS)
             .collect();
         let damaged = rings.len() != all;
+        // A file of an earlier build: each command comes from its name.
+        for ring in rings.iter_mut().filter(|ring| ring.command.is_empty()) {
+            ring.command = command_from(&ring.name, &used);
+            used.insert(ring.command.clone());
+        }
         Ok((rings, damaged))
     }
 }
@@ -192,9 +211,15 @@ fn presets() -> Vec<Ring> {
     ];
     // A light PDF: compress with the level high. The other steps use the defaults.
     let rings = names.into_iter().zip(steps).enumerate();
+    let mut used = HashSet::new();
     rings
         .map(|(number, (name, steps))| Ring {
             id: format!("preset{}", number + 1),
+            command: {
+                let command = command_from(name, &used);
+                used.insert(command.clone());
+                command
+            },
             name: name.into(),
             steps: steps
                 .map(|tool| Step {

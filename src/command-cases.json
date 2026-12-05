@@ -1,0 +1,82 @@
+{
+  "comment": "The rule of the command name of a ring. src/commands.ts and the Rust code must give the same results: each side tests this file.",
+  "fromName": [
+    [
+      "Listo para mandar",
+      "listo-para-mandar"
+    ],
+    [
+      "Fotos a PDF liviano",
+      "fotos-a-pdf-liviano"
+    ],
+    [
+      "Compartir sin rastros",
+      "compartir-sin-rastros"
+    ],
+    [
+      "Confidencial",
+      "confidencial"
+    ],
+    [
+      "Ready to send",
+      "ready-to-send"
+    ],
+    [
+      "  Año 2026: facturas (ñandú)!  ",
+      "ano-2026-facturas-nandu"
+    ],
+    [
+      "Über_Größe",
+      "uber_gro-e"
+    ],
+    [
+      "__Hola",
+      "hola"
+    ],
+    [
+      "a -- b",
+      "a-b"
+    ],
+    [
+      "日本",
+      "ring"
+    ],
+    [
+      "Un nombre muy largo para la terminal de comandos del sistema",
+      "un-nombre-muy-largo-para-la-terminal-de"
+    ],
+    [
+      "Škoda Łódź",
+      "skoda-odz"
+    ],
+    [
+      "Ærø 2027",
+      "r-2027"
+    ],
+    [
+      "ÇA VA?",
+      "ca-va"
+    ],
+    [
+      "___",
+      "ring"
+    ]
+  ],
+  "valid": [
+    "a",
+    "0",
+    "listo-para-mandar",
+    "a_b",
+    "abcdefghijabcdefghijabcdefghijabcdefghij"
+  ],
+  "invalid": [
+    "",
+    "-a",
+    "_a",
+    "A",
+    "año",
+    "a b",
+    "a.b",
+    "abcdefghijabcdefghijabcdefghijabcdefghijk"
+  ]
+}

@@ -59,6 +59,7 @@
 .add-row .secondary { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 select { flex: 1; min-width: 0; min-height: 40px; padding: 6px 8px; border: 2px solid #8a6248; background: var(--background); color: var(--text); font: inherit; }
 select:disabled { color: #7d6a58; }
+.code { font-family: ui-monospace, Menlo, Consolas, monospace; }
 #app.editor .ring-panel { display: grid; gap: 20px; align-content: start; align-self: start; position: sticky; top: 20px; padding: 20px; background: var(--panel); }
 
 /* Tool */

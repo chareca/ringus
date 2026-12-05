@@ -60,7 +60,7 @@ try {
   await rings.waitForTimeout(700);
   await rings.screenshot({ path: join(out, "home.png") });
   await rings.getByRole("button", { name: "New ring" }).click();
-  await rings.getByLabel("Name").fill("Monthly invoices");
+  await rings.getByLabel("Name", { exact: true }).fill("Monthly invoices");
   for (const tool of ["Merge PDF", "Compress PDF", "Remove metadata"]) {
     await rings.locator("select").selectOption({ label: tool });
     await rings.getByRole("button", { name: "Add", exact: true }).click();

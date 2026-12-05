@@ -2010,6 +2010,7 @@ fn clean_removes_the_metadata_of_photos() {
     let jobs = jobs(&dir);
     let only = Ring {
         id: String::new(),
+        command: String::new(),
         name: "Only clean".into(),
         steps: vec![Step {
             tool: "clean".into(),
@@ -2657,9 +2658,81 @@ fn ring(name: &str, steps: &[(&str, &[(&str, &str)])]) -> Ring {
     let job = chain("x", &[], steps);
     Ring {
         id: String::new(),
+        command: String::new(),
         name: name.into(),
         steps: job.then.unwrap(),
     }
+}
+
+#[test]
+fn each_ring_has_a_command() {
+    let dir = folder("ring commands");
+    let jobs = jobs(&dir);
+    // The presets: the command comes from the name, in the language of the system.
+    for preset in jobs.list_rings().unwrap() {
+        assert!(
+            [
+                "ready-to-send",
+                "listo-para-mandar",
+                "photos-to-a-light-pdf",
+                "fotos-a-pdf-liviano",
+                "share-without-traces",
+                "compartir-sin-rastros",
+                "confidential",
+                "confidencial"
+            ]
+            .contains(&preset.command.as_str()),
+            "{}",
+            preset.command
+        );
+    }
+    let save = |name: &str, command: &str| {
+        let ring = Ring {
+            command: command.into(),
+            ..ring(name, &[("compress", &[])])
+        };
+        jobs.save_ring(ring).map(|ring| ring.command)
+    };
+    assert_eq!(
+        save("Ñandú  Más Rápido!", ""),
+        Ok("nandu-mas-rapido".into())
+    );
+    assert_eq!(
+        save("Ñandú más rápido", ""),
+        Ok("nandu-mas-rapido-2".into())
+    );
+    assert_eq!(save("中文", ""), Ok("ring".into()));
+    assert_eq!(save("x", "my_ring-1"), Ok("my_ring-1".into()));
+    assert_eq!(
+        save(&"Long name ".repeat(6), ""),
+        Ok("long-name-long-name-long-name-long-name".into())
+    );
+    for wrong in ["my_ring-1", "-x", "_x", "Big", "a b", "é", &"a".repeat(41)] {
+        assert_eq!(save("y", wrong), Err(ErrorCode::InvalidOption), "{wrong}");
+    }
+    // A change keeps the command, and a ring can keep its own command.
+    let mut first = jobs
+        .list_rings()
+        .unwrap()
+        .into_iter()
+        .find(|ring| ring.command == "my_ring-1")
+        .unwrap();
+    first.name = "Other name".into();
+    assert_eq!(jobs.save_ring(first.clone()).unwrap().command, "my_ring-1");
+
+    // A file of an earlier build has no commands: they come from the names.
+    let file = dir.join("config/rings.json");
+    fs::write(&file, r#"{"version":1,"rings":[{"id":"a1","name":"Mío","steps":[{"tool":"compress","options":{}}]},{"id":"a2","name":"mio","steps":[{"tool":"clean","options":{}}]}]}"#).unwrap();
+    let commands: Vec<_> = jobs
+        .list_rings()
+        .unwrap()
+        .into_iter()
+        .map(|ring| ring.command)
+        .collect();
+    assert_eq!(commands, ["mio", "mio-2"]);
+    // A command that is not valid, or two rings with one command: the file is damaged for that ring.
+    fs::write(&file, r#"{"version":1,"rings":[{"id":"a1","command":"x","name":"A","steps":[{"tool":"compress","options":{}}]},{"id":"a2","command":"x","name":"B","steps":[{"tool":"clean","options":{}}]},{"id":"a3","command":"Bad","name":"C","steps":[{"tool":"clean","options":{}}]}]}"#).unwrap();
+    assert_eq!(jobs.list_rings().unwrap().len(), 1);
 }
 
 #[test]
@@ -2962,7 +3035,7 @@ fn chains_and_rings_on_the_command_line() {
     };
     let (code, output, errors) = ringus(
         &[
-            "merge", "a.pdf", "b.pdf", "+", "compress", "--level", "high", "+", "clean",
+            "--chain", "merge", "compress", "--level", "high", "clean", "-f", "a.pdf", "b.pdf",
         ],
         "",
     );
@@ -2972,23 +3045,50 @@ fn chains_and_rings_on_the_command_line() {
         "{output}"
     );
     assert_eq!(texts(output.trim()), ["uno", "dos"]);
+    // The short form, and one tool with -f.
+    let (code, _, errors) = ringus(
+        &[
+            "-c", "rotate", "--angle", "180", "clean", "--files", "a.pdf",
+        ],
+        "",
+    );
+    assert_eq!((code, errors.as_str()), (0, ""));
+    let (code, output, _) = ringus(&["compress", "-f", "b.pdf"], "");
+    assert!(
+        code == 0 && output.trim().ends_with("b-compressed.pdf"),
+        "{output}"
+    );
 
+    // The list shows the command and the name. The language of the presets depends on the system.
     let (code, output, _) = ringus(&["rings"], "");
     assert_eq!(code, 0);
-    let first = output.lines().next().unwrap();
-    let name = first.split('\t').next().unwrap().to_owned();
-    assert!(first.ends_with("merge + compress"), "{output}");
-    let (code, output, errors) = ringus(&["ring", &name, "a.pdf", "b.pdf"], "");
+    let first: Vec<_> = output.lines().next().unwrap().split('\t').collect();
+    assert!(
+        matches!(
+            first[..],
+            ["ready-to-send", "Ready to send", ..] | ["listo-para-mandar", "Listo para mandar", ..]
+        ),
+        "{output}"
+    );
+    let command = first[0].to_owned();
+    let (code, output, errors) = ringus(&["ring", &command, "-f", "a.pdf", "b.pdf"], "");
     assert_eq!((code, errors.as_str()), (0, ""));
     assert!(
         output.trim().ends_with("a-merged-compressed.pdf"),
         "{output}"
     );
-    assert!(ringus(&["rings", "--json"], "").1.starts_with('['));
+    assert!(ringus(&["rings", "--json"], "").1.contains("\"command\""));
 
     // The password of a step comes from stdin, never from an argument.
     let (code, output, _) = ringus(
-        &["compress", "a.pdf", "+", "protect", "--password-stdin"],
+        &[
+            "-c",
+            "compress",
+            "protect",
+            "-f",
+            "a.pdf",
+            "--password-stdin",
+        ],
         "1234\n",
     );
     assert_eq!(code, 0);
@@ -2997,74 +3097,134 @@ fn chains_and_rings_on_the_command_line() {
     assert!(pdf.needs_password().unwrap() && pdf.authenticate("1234").unwrap());
     // First the password of the input, then the password of each step, in the order of the steps.
     let (code, output, errors) = ringus(
-        &["unlock", &locked, "+", "protect", "--password-stdin"],
+        &["-c", "unlock", "protect", "-f", &locked, "--password-stdin"],
         "1234\n5678\n",
     );
     assert_eq!((code, errors.as_str()), (0, ""));
     let mut pdf = PdfDocument::open(output.trim()).unwrap();
     assert!(pdf.needs_password().unwrap() && pdf.authenticate("5678").unwrap());
     let (code, output, _) = ringus(
-        &["compress", &locked, "+", "clean", "--password-stdin"],
+        &["-c", "compress", "clean", "-f", &locked, "--password-stdin"],
         "1234\n",
     );
     assert_eq!(code, 0);
     let mut pdf = PdfDocument::open(output.trim()).unwrap();
     assert!(pdf.needs_password().unwrap() && pdf.authenticate("1234").unwrap());
-    assert!(
-        ringus(&["--help"], "")
-            .1
-            .contains("the password of the input first")
-    );
+    let help = ringus(&["--help"], "").1;
+    assert!(help.contains("the password of the input first") && help.contains("ringus --chain"));
+    assert!(help.contains("ringus ring ") && !help.contains(" + "));
     // A chain or a ring without passwords does not read stdin.
-    let (code, _, errors) = ringus(&["compress", "a.pdf", "+", "clean", "--password-stdin"], "");
+    let (code, _, errors) = ringus(
+        &["-c", "compress", "clean", "-f", "a.pdf", "--password-stdin"],
+        "",
+    );
     assert_eq!((code, errors.as_str()), (0, ""));
-    let (code, _, errors) = ringus(&["ring", &name, "a.pdf", "b.pdf", "--password-stdin"], "");
+    let (code, _, errors) = ringus(
+        &["ring", &command, "-f", "a.pdf", "b.pdf", "--password-stdin"],
+        "",
+    );
     assert_eq!((code, errors.as_str()), (0, ""));
-    for wrong in [
-        &["merge", "a.pdf", "b.pdf", "+"][..],
-        &["merge", "a.pdf", "+", "compress", "b.pdf"],
-        &["merge", "a.pdf", "b.pdf", "+", "other"],
-        &["compress", "a.pdf", "+", "protect", "--new_password", "1"],
-        &["compress", "a.pdf", "+", "rotate", "--level", "high"],
-        &["ring", "a.pdf"],
-    ] {
-        assert_eq!(ringus(wrong, "").0, 2, "{wrong:?}");
-    }
-    let (code, _, errors) = ringus(&["ring", "No ring", "a.pdf"], "");
-    assert!(code == 1 && errors.contains("ringus rings"), "{errors}");
-    // An order without sense stops before the question for a password.
+
+    // Clear messages, before the question for a password.
     for (args, message) in [
         (
-            &["protect", "a.pdf", "+", "compress"][..],
+            &["merge", "a.pdf", "b.pdf", "+", "compress"][..],
+            "\"+\" is not a file",
+        ),
+        (
+            &["-c", "merge", "a.pdf", "-f", "b.pdf"],
+            "write the files after -f",
+        ),
+        (
+            &["-c", "merge", "other", "-f", "a.pdf"],
+            "The tool \"other\" does not exist",
+        ),
+        (&["other", "a.pdf"], "The tool \"other\" does not exist"),
+        (
+            &["-c", "--level", "high", "compress", "clean", "-f", "a.pdf"],
+            "The option --level must follow a tool",
+        ),
+        (
+            &["-c", "compress", "rotate", "--level", "high", "-f", "a.pdf"],
+            "The option --level does not exist for rotate",
+        ),
+        (
+            &[
+                "-c",
+                "compress",
+                "protect",
+                "--new_password",
+                "1",
+                "-f",
+                "a.pdf",
+            ],
+            "The option --new_password does not exist for protect",
+        ),
+        (
+            &["-c", "compress", "clean", "a.pdf"],
+            "write the files after -f",
+        ),
+        (&["-c", "compress", "clean"], "A chain needs -f"),
+        (
+            &["-c", "compress", "-f", "a.pdf"],
+            "A chain needs at least 2 tools",
+        ),
+        (
+            &["-c", "compress", "clean", "-f", "a.pdf", "--level", "high"],
+            "Write the options of a tool before -f",
+        ),
+        (&["ring", "-f", "a.pdf"], "Write the command of a ring"),
+        (&["merge"], "Write the name of a file"),
+        (
+            &["-c", "protect", "compress", "-f", "a.pdf"],
             "protect can only be the last step",
         ),
         (
-            &["to_markdown", "a.pdf", "+", "compress"],
+            &["-c", "to_markdown", "compress", "-f", "a.pdf"],
             "to_markdown can only be the last step",
         ),
         (
-            &["compress", "a.pdf", "+", "unlock"],
+            &["-c", "compress", "unlock", "-f", "a.pdf"],
             "unlock can only be the first step",
         ),
         (
-            &["compress", "a.pdf", "+", "compress"],
+            &["-c", "compress", "compress", "-f", "a.pdf"],
             "compress cannot follow compress",
         ),
         (
-            &["compress", "a.pdf", "+", "clean", "+", "compress"],
+            &["-c", "compress", "clean", "compress", "-f", "a.pdf"],
             "compress can be only one time in a chain",
         ),
         (
-            &["pdf_to_image", "a.pdf", "+", "image_to_pdf"],
+            &["-c", "pdf_to_image", "image_to_pdf", "-f", "a.pdf"],
             "image_to_pdf cannot follow pdf_to_image",
         ),
     ] {
         let (code, output, errors) = ringus(args, "");
-        assert_eq!(code, 2, "{args:?}");
+        assert_eq!(code, 2, "{args:?}: {errors}");
         assert!(
-            errors.starts_with(message) && !errors.contains("assword") && output.is_empty(),
-            "{errors}"
+            errors.contains(message) && !errors.contains("New password") && output.is_empty(),
+            "{args:?}: {errors}"
         );
     }
-    assert!(ringus(&["--help"], "").1.contains("ringus ring"));
+    let (code, _, errors) = ringus(&["ring", "no-ring", "-f", "a.pdf"], "");
+    assert!(code == 1 && errors.contains("ringus rings"), "{errors}");
+}
+
+/// The frontend (src/commands.ts) tests the same file: the two sides must give the same command names.
+#[test]
+fn command_names_agree_with_the_frontend() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../src/command-cases.json")).unwrap();
+    let none = std::collections::HashSet::new();
+    for case in cases["fromName"].as_array().unwrap() {
+        let (name, expected) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
+        assert_eq!(ringus::tools::command_from(name, &none), expected, "{name}");
+    }
+    for (key, valid) in [("valid", true), ("invalid", false)] {
+        for command in cases[key].as_array().unwrap() {
+            let command = command.as_str().unwrap();
+            assert_eq!(ringus::tools::valid_command(command), valid, "{command}");
+        }
+    }
 }

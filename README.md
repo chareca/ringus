@@ -90,13 +90,13 @@ Each tool is also a command:
 ringus merge a.pdf b.pdf
 ringus compress report.pdf --level high
 ringus to_markdown contract.docx
-ringus merge a.pdf b.pdf + compress --level high + clean
-ringus ring "Ready to send" a.pdf b.pdf
+ringus --chain merge compress --level high clean -f a.pdf b.pdf
+ringus ring ready-to-send -f a.pdf b.pdf
 ringus rings
 ringus --help
 ```
 
-A `+` starts the next step of a chain. Passwords never go in the command: Ringus asks for them, or reads them with `--password-stdin`.
+`--chain` (or `-c`) runs a chain: each tool name starts a step, an option belongs to the tool before it, and the files follow `-f` (or `--files`). `ringus rings` shows the command and the name of each saved ring. Passwords never go in the command: Ringus asks for them, or reads them with `--password-stdin`.
 
 ## Development
 

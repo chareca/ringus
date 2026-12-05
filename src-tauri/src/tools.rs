@@ -114,6 +114,9 @@ pub struct Step {
 #[serde(deny_unknown_fields)]
 pub struct Ring {
     pub id: String,
+    /// The name for the command line. A file of an earlier build has none: it comes from the name.
+    #[serde(default)]
+    pub command: String,
     pub name: String,
     pub steps: Vec<Step>,
 }
@@ -569,6 +572,55 @@ impl Files {
     }
 }
 
+/// The maximum number of characters in the command of a ring.
+pub const MAX_COMMAND: usize = 40;
+
+/// a-z, digits, "-" and "_". The first character is a letter or a digit.
+pub fn valid_command(command: &str) -> bool {
+    (1..=MAX_COMMAND).contains(&command.len())
+        && command.starts_with(|first: char| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && command
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
+
+/// A command from a name: "Ñandú más rápido" gives "nandu-mas-rapido". If it is in use: "nandu-mas-rapido-2".
+pub fn command_from(name: &str, used: &std::collections::HashSet<String>) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    // The same steps as src/commands.ts (src/command-cases.json tests the two): NFD without the accents, lowercase,
+    // and each group of other characters becomes one "-".
+    let plain = name
+        .nfd()
+        .filter(|letter| !('\u{300}'..='\u{36f}').contains(letter))
+        .collect::<String>()
+        .to_lowercase();
+    let mut base = String::new();
+    for letter in plain.chars() {
+        if letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '_' {
+            base.push(letter);
+        } else if !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    let trim = |text: &str, size: usize| {
+        let text = text.trim_start_matches(['-', '_']);
+        let text: String = text.chars().take(size).collect();
+        text.trim_end_matches('-').to_owned()
+    };
+    let base = Some(trim(&base, MAX_COMMAND)).filter(|base| !base.is_empty());
+    let base = base.unwrap_or_else(|| "ring".into());
+    (1..)
+        .map(|number| match number {
+            1 => base.clone(),
+            _ => {
+                let suffix = format!("-{number}");
+                trim(&base, MAX_COMMAND - suffix.len()) + &suffix
+            }
+        })
+        .find(|command| !used.contains(command))
+        .unwrap_or_default()
+}
+
 impl Ring {
     /// The frontend is not trusted, and a person can change the file of the rings.
     pub fn check(&self) -> Result<(), ErrorCode> {
@@ -576,7 +628,8 @@ impl Ring {
         let valid_name = !name.trim().is_empty()
             && name.chars().count() <= MAX_NAME
             && !name.chars().any(char::is_control);
-        if !valid_name || self.steps.is_empty() || self.steps.len() > MAX_STEPS {
+        let command = self.command.is_empty() || valid_command(&self.command);
+        if !valid_name || !command || self.steps.is_empty() || self.steps.len() > MAX_STEPS {
             return Err(ErrorCode::InvalidOption);
         }
         for step in &self.steps {

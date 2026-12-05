@@ -577,8 +577,8 @@ test("make, edit and delete a ring", async ({ page, axe }) => {
   await axe();
   await page.getByRole("button", { name: "Guardar el ring" }).click();
   await expect(page.getByText("Poné un nombre.")).toBeVisible();
-  await expect(page.getByLabel("Nombre")).toBeFocused();
-  await page.getByLabel("Nombre").fill("Facturas");
+  await expect(page.getByLabel("Nombre", { exact: true })).toBeFocused();
+  await page.getByLabel("Nombre", { exact: true }).fill("Facturas");
 
   const add = async (tool: string) => {
     await page.getByLabel("Agregar un paso").selectOption({ label: tool });
@@ -612,7 +612,7 @@ test("make, edit and delete a ring", async ({ page, axe }) => {
   await expect(page.getByText("Comprimir PDF → Proteger PDF")).toBeVisible();
   await page.getByRole("button", { name: "Editar el ring" }).click();
   await expect(page.getByRole("heading", { name: "Editar ring" })).toBeVisible();
-  await page.getByLabel("Nombre").fill("Facturas del mes");
+  await page.getByLabel("Nombre", { exact: true }).fill("Facturas del mes");
   await page.getByRole("button", { name: "Guardar el ring" }).click();
   await expect(page.getByRole("heading", { name: "Facturas del mes", level: 1 })).toBeVisible();
 
@@ -837,6 +837,9 @@ test("merge: a locked PDF shows a lock, a damaged file a neutral page, and an im
 // macOS: the app keeps the area of the three window buttons free. The test is the same on each system.
 test.describe("on macOS", () => {
 test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" });
+// The buttons of macOS: the test sets the platform, so that CI on Linux checks the same layout.
+test.describe("macOS", () => {
+test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)" });
 for (const [width, height] of [[1100, 720], [1400, 900]] as const) {
   test(`the tool screen and the ring editor are in the center of the window: ${width} x ${height}`, async ({ page }) => {
     await page.setViewportSize({ width, height });
@@ -867,12 +870,13 @@ for (const [width, height] of [[1100, 720], [1400, 900]] as const) {
   });
 }
 });
+});
 
 test("with files, a new ring that fits is active after the save, and the editor checks the name and keeps the focus", async ({ page }) => {
   await page.goto("/");
   await choose(page, "a.pdf");
   await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
-  const name = page.getByLabel("Nombre");
+  const name = page.getByLabel("Nombre", { exact: true });
   await name.fill("confidencial");
   await name.blur();
   await expect(name).toHaveAttribute("aria-invalid", "true");
@@ -919,7 +923,7 @@ test("a Split step in 'each page' mode never keeps a hidden page list", async ({
   // The editor: ranges with a page list, then back to each page.
   await page.getByRole("button", { name: "Empezar de nuevo" }).click();
   await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
-  await page.getByLabel("Nombre").fill("Partes");
+  await page.getByLabel("Nombre", { exact: true }).fill("Partes");
   await page.getByLabel("Agregar un paso").selectOption({ label: "Dividir PDF" });
   await page.getByRole("button", { name: "Agregar", exact: true }).click();
   await page.getByRole("radio", { name: "Las partes que elija" }).check();
@@ -935,16 +939,16 @@ test("a Split step in 'each page' mode never keeps a hidden page list", async ({
 test("a late save of a ring refreshes the rings, but does not close a newer editor", async ({ page }) => {
   await page.goto("/");
   await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
-  await page.getByLabel("Nombre").fill("tarde");
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
   await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
   await page.getByRole("button", { name: "Agregar", exact: true }).click();
   await page.getByRole("button", { name: "Guardar el ring" }).click();
   await page.getByRole("button", { name: "Volver" }).click();
   await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
-  await page.getByLabel("Nombre").fill("Otro");
+  await page.getByLabel("Nombre", { exact: true }).fill("Otro");
   await page.waitForTimeout(1000); // The mock saves "tarde" after 700 ms.
   await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeVisible();
-  await expect(page.getByLabel("Nombre")).toHaveValue("Otro");
+  await expect(page.getByLabel("Nombre", { exact: true })).toHaveValue("Otro");
   await page.getByRole("button", { name: "Volver" }).click();
   await rings(page).getByRole("button", { name: /Ver más/ }).click();
   await expect(rings(page).getByRole("button", { name: "tarde" })).toBeVisible();
@@ -972,4 +976,45 @@ test("file cards: a preview that failed one time is asked again", async ({ page 
   await page.getByRole("button", { name: "Volver" }).click();
   await page.locator(".drop .cta").click();
   await expect(page.locator(".file-grid .page").first().locator("img")).toBeVisible();
+});
+
+test("the command name of a ring follows the name until the user edits it", async ({ page, axe }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  const name = page.getByLabel("Nombre", { exact: true });
+  const command = page.getByLabel("Nombre en la terminal");
+  await name.fill("Año 2026: Facturas");
+  await expect(command).toHaveValue("ano-2026-facturas");
+  await expect(page.getByText("ringus ring ano-2026-facturas")).toBeVisible();
+  await axe();
+
+  await command.fill("Mal nombre");
+  await command.blur();
+  await expect(command).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByText("Usá minúsculas sin acentos")).toBeVisible();
+  await command.fill("listo-para-mandar");
+  await command.blur();
+  await expect(page.getByText("Otro ring ya usa ese nombre en la terminal.")).toBeVisible();
+  await command.fill("facturas");
+  await command.blur();
+  await expect(command).toHaveAttribute("aria-invalid", "false");
+  // Edited: a new name does not change it.
+  await name.fill("Facturas del mes");
+  await expect(command).toHaveValue("facturas");
+
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await expect(command).toHaveValue("facturas");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «Facturas del mes».");
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!).find((ring: { name: string }) => ring.name === "Facturas del mes"));
+  expect(saved.command).toBe("facturas");
+
+  // A saved ring keeps its command when the user changes its name: scripts can use it.
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await expect(command).toHaveValue("confidencial");
+  await name.fill("Secreto");
+  await expect(command).toHaveValue("confidencial");
 });

@@ -50,7 +50,17 @@ export type Step = { tool: string; options: Record<string, string> };
  * A saved chain of tools, with a name of the user. The steps never contain a password:
  * the app asks for the "password" options when the user runs the ring.
  */
-export type Ring = { id: string; name: string; steps: Step[] };
+export type Ring = {
+  id: string;
+  /** The name that the app shows, free text ("Listo para mandar"). */
+  name: string;
+  /**
+   * The name for the command line: lowercase letters a-z, digits, "-" and "_", 1 to 40 characters, starts with a letter or a digit,
+   * unique ("listo-para-mandar"). save_ring with command "" makes it from the name (accents removed, spaces become "-").
+   */
+  command: string;
+  steps: Step[];
+};
 
 export type Job = {
   /** A random ID from the frontend, for cancel(). */
@@ -137,8 +147,10 @@ export type ErrorCode =
  * Presets (names in the language of the system at the first start): "Listo para mandar" merge + compress,
  * "Fotos a PDF liviano" image_to_pdf + compress (level high), "Compartir sin rastros" clean + compress, "Confidencial" clean + protect.
  *
- * The command line uses the same table: `ringus merge a.pdf b.pdf`, a chain `ringus merge a.pdf b.pdf + compress --level high + clean`,
- * a ring `ringus ring "Listo para mandar" a.pdf b.pdf`, and `ringus rings`.
+ * The command line uses the same table. One tool: `ringus merge a.pdf b.pdf` (files after the tool, or after -f).
+ * A chain: `ringus --chain merge compress --level high clean -f a.pdf b.pdf` (-c is the short form): each tool name starts a step,
+ * and an option belongs to the tool before it. A ring: `ringus ring listo-para-mandar -f a.pdf b.pdf`. The list: `ringus rings`.
+ * -f / --files starts the list of files. A chain and a ring need -f.
  */
 export type Command =
   | "list_tools"

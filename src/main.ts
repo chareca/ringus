@@ -2,6 +2,7 @@ import "./style.css";
 import { backend } from "./backend";
 import type { ErrorCode, Family, FileInfo, Inspection, Option, Ring, Tool } from "./contract";
 import { field, h, icon } from "./dom";
+import { commandOf, validCommand } from "./commands";
 import { fileGrid } from "./files";
 import { pageGrid } from "./grid";
 import { t } from "./i18n";
@@ -373,16 +374,42 @@ function fileList(current: Open) {
 
 /** The draft of the open editor. A save or a delete that ends late closes only its own editor. */
 let editing: Ring | undefined;
+/** Drafts with a command name of their own: it does not follow the name. A saved ring keeps its command, because scripts use it. */
+const ownCommand = new WeakSet<Ring>();
 
 /** from: the ring screen that opened the editor. A new ring has no `from`. */
-function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from ?? { id: "", name: "", steps: [] })) {
+function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from ?? { id: "", name: "", command: "", steps: [] })) {
   editing = draft;
+  if (from) ownCommand.add(draft);
   const problem = h("p", { className: "error", role: "alert" });
   const { el: nameField, input: nameInput, setError: nameError } = field(t("ring.name"), t("ring.name.hint"), { value: draft.name, maxLength: 60, autocomplete: "off" });
   nameInput.oninput = () => {
     draft.name = nameInput.value;
     if (draft.name.trim()) nameError("");
+    if (ownCommand.has(draft)) return;
+    draft.command = commandInput.value = commandOf(draft.name);
+    showCommand();
   };
+
+  // The command name: `ringus ring <command>`. It follows the name until the user edits it. Rust checks it again.
+  const { el: commandField, input: commandInput, setError: commandError } = field(t("ring.command"), "", { value: draft.command, maxLength: 40, autocomplete: "off", spellcheck: false });
+  const commandHint = commandField.querySelector(".hint")!;
+  commandHint.classList.add("code");
+  const showCommand = () => (commandHint.textContent = t("ring.command.hint", { command: draft.command || "…" }));
+  showCommand();
+  commandInput.oninput = () => {
+    ownCommand.add(draft);
+    draft.command = commandInput.value;
+    showCommand();
+    if (validCommand(draft.command)) commandError("");
+  };
+  const checkCommand = () => {
+    const taken = rings.some((item) => item.id !== draft.id && item.command === draft.command);
+    const error = !validCommand(draft.command) ? t("ring.command.error") : taken ? t("ring.command.taken") : "";
+    commandError(error);
+    return !error;
+  };
+  commandInput.onchange = checkCommand;
   const checkName = () => {
     const text = draft.name.trim();
     const same = (other: string) => other.trim().toLocaleLowerCase() === text.toLocaleLowerCase();
@@ -391,7 +418,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     return !error;
   };
   nameInput.onchange = checkName;
-  const checks: (() => boolean)[] = [checkName];
+  const checks: (() => boolean)[] = [checkName, checkCommand];
   const orderErrors: HTMLElement[] = [];
   /** Draws the editor again. focus: the step and the button that get the focus (the labels contain the step number). */
   const again = (focus?: { step: number; key: string }) => {
@@ -516,6 +543,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
         addHint)),
     h("div", { className: "ring-panel" },
       nameField,
+      commandField,
       problem,
       save,
       from && button(t("ring.delete"), () => void remove(), "secondary")));

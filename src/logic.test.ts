@@ -3,6 +3,8 @@ import cargo from "../src-tauri/Cargo.toml?raw";
 import { version } from "../package.json";
 import en from "./en.json";
 import es from "./es.json";
+import cases from "./command-cases.json";
+import { commandOf, validCommand } from "./commands";
 import type { Ring } from "./contract";
 import { nextTools, tools } from "./mock";
 import { badStep, chain, move, secrets, shown } from "./rings";
@@ -77,7 +79,7 @@ test("the two languages have the same texts, also for each tool and option", () 
   }
 });
 
-const ring = (id: string, ...steps: string[]): Ring => ({ id, name: id, steps: steps.map((tool) => ({ tool, options: {} })) });
+const ring = (id: string, ...steps: string[]): Ring => ({ id, name: id, command: id, steps: steps.map((tool) => ({ tool, options: {} })) });
 
 test("a ring step that cannot follow the steps before it is the bad step", async () => {
   const next = async (before: string[]) => nextTools([], before) ?? [];
@@ -118,7 +120,7 @@ test("a prefix that next_tools rejects permits no tools: its next step is the ba
 });
 
 test("a ring asks for its passwords, and each step gets only its own", () => {
-  const secret = { id: "secret", name: "S", steps: [{ tool: "clean", options: {} }, { tool: "protect", options: {} }] };
+  const secret = { id: "secret", name: "S", command: "s", steps: [{ tool: "clean", options: {} }, { tool: "protect", options: {} }] };
   expect(secrets(secret, tools).map((option) => option.id)).toEqual(["new_password"]);
   expect(chain(secret, tools, { new_password: "x" })).toEqual({ first: { tool: "clean", options: {} }, rest: [{ tool: "protect", options: { new_password: "x" } }], joins: false });
 });
@@ -137,8 +139,14 @@ test("My Rings shows 3 rings, the rings that fit first, and all of them on reque
 });
 
 test("Split keeps its page list only in 'ranges' mode, also in a ring", () => {
-  const split = (options: Record<string, string>) => ({ id: "s", name: "S", steps: [{ tool: "split", options }] });
+  const split = (options: Record<string, string>) => ({ id: "s", name: "S", command: "s", steps: [{ tool: "split", options }] });
   expect(chain(split({ mode: "each", pages: "2" }), tools, {}).first.options).toEqual({ mode: "each" });
   expect(chain(split({ pages: "2" }), tools, {}).first.options).toEqual({});
   expect(chain(split({ mode: "ranges", pages: "2" }), tools, {}).first.options).toEqual({ mode: "ranges", pages: "2" });
+});
+
+test("the command name of a ring follows the shared cases of Rust and TypeScript", () => {
+  for (const [name, command] of cases.fromName) expect(commandOf(name!)).toBe(command);
+  for (const command of cases.valid) expect(validCommand(command)).toBe(true);
+  for (const command of cases.invalid) expect(validCommand(command)).toBe(false);
 });
