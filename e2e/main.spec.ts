@@ -831,6 +831,9 @@ test("merge: a locked PDF shows a lock, a damaged file a neutral page, and an im
   await axe();
 });
 
+// macOS: the app keeps the area of the three window buttons free. The test is the same on each system.
+test.describe("on macOS", () => {
+test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" });
 for (const [width, height] of [[1100, 720], [1400, 900]] as const) {
   test(`the tool screen and the ring editor are in the center of the window: ${width} x ${height}`, async ({ page }) => {
     await page.setViewportSize({ width, height });
@@ -860,6 +863,7 @@ for (const [width, height] of [[1100, 720], [1400, 900]] as const) {
     await page.screenshot({ path: `.review-shots/editor-${width}x${height}.png` });
   });
 }
+});
 
 test("with files, a new ring that fits is active after the save, and the editor checks the name and keeps the focus", async ({ page }) => {
   await page.goto("/");
