@@ -1,0 +1,38 @@
+# Known advisories that do not affect Ringus now (decision of the user, 2026-12-05).
+# Each one expires: then the daily check fails again, and a person examines it again.
+# All of them come from the Linux part of Tauri (GTK 3 and D-Bus). A new version of Tauri can remove them.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "chrono is unmaintained. It is in Cargo.lock, but no target of Ringus compiles it."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "proc-macro-error is unmaintained. Only the GTK 3 macros of Tauri on Linux use it, and only at build time."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0429"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "glib 0.18 VariantStrIter is unsound. Ringus does not use VariantStrIter. The fix (glib 0.20) needs a new GTK stack in Tauri."
+
+[[IgnoredVulns]]
+id = "GHSA-wrw7-89jp-8q8g"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "The same glib advisory as RUSTSEC-2024-0429."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "zbus_names is unmaintained (merged into zbus 6). Two Tauri plugins use it on Linux."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "zvariant is unmaintained (merged into zbus 6). Two Tauri plugins use it on Linux."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+ignoreUntil = 2027-03-05T00:00:00Z
+reason = "zvariant_derive is unmaintained (merged into zbus 6). Two Tauri plugins use it on Linux."
