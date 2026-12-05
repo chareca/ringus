@@ -172,6 +172,7 @@ for (const [width, height] of [[1000, 730], [1100, 720], [1400, 900], [800, 600]
       expect(Math.abs(box.y + box.height / 2 - height / 2)).toBeLessThanOrEqual(2);
       expect(box.y).toBeGreaterThan(50);
     }
+    await expect(page.locator(".right .my-rings")).toBeVisible();
   });
 }
 
@@ -522,4 +523,203 @@ test("more than 1000 files: the first ones open, and the others wait", async ({ 
   await expect(page.locator("#notice")).toContainText("hasta 1000 archivos");
   await page.getByRole("button", { name: "Quitar archivos" }).click();
   await expect(page.locator(".drop")).toContainText("200 PDF");
+});
+
+// My Rings
+
+/** Saves a screenshot for the review, at the two design sizes. */
+async function shots(page: Page, name: string) {
+  for (const [width, height] of [[1100, 720], [800, 600]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.screenshot({ path: `.review-shots/${name}-${width}x${height}.png` });
+  }
+  await page.setViewportSize({ width: 1100, height: 720 });
+}
+
+const rings = (page: Page) => page.locator(".my-rings");
+
+test("My Rings: exactly 3 rings have no 'Ver más'", async ({ page, axe }) => {
+  await page.addInitScript(() => {
+    const ring = (id: string) => ({ id, name: `Anillo ${id}`, steps: [{ tool: "compress", options: { level: "medium" } }] });
+    localStorage.setItem("rings", JSON.stringify(["a", "b", "c"].map(ring)));
+  });
+  await page.goto("/");
+  await expect(rings(page).locator(".pick")).toHaveText(["Anillo a", "Anillo b", "Anillo c"]);
+  await expect(rings(page).getByRole("button", { name: /Ver más/ })).toHaveCount(0);
+  await expect(rings(page).getByRole("button", { name: "Nuevo ring" })).toBeVisible();
+  await axe();
+});
+
+test("My Rings: 3 of 4 rings, 'Ver más' shows all, and with files only the rings that fit", async ({ page, axe }) => {
+  await page.goto("/");
+  await expect(rings(page).getByRole("heading", { name: "My Rings" })).toBeVisible();
+  await expect(rings(page).locator(".pick")).toHaveCount(3);
+  const more = rings(page).getByRole("button", { name: "Ver más (4)" });
+  await more.click();
+  await expect(rings(page).locator(".pick")).toHaveCount(4);
+  await expect(rings(page).getByRole("button", { name: "Ver menos" })).toBeFocused();
+  await expect(rings(page).getByRole("button", { name: "Ver menos" })).toHaveAttribute("aria-expanded", "true");
+  await axe();
+
+  await choose(page, "a.pdf");
+  await expect(rings(page).locator(".pick:enabled")).toHaveText(["Compartir sin rastros", "Confidencial"]);
+  await expect(rings(page).getByRole("button", { name: "Listo para mandar" })).toBeDisabled();
+  await rings(page).getByRole("button", { name: "Ver menos" }).click();
+  await expect(rings(page).locator(".pick")).toHaveText(["Compartir sin rastros", "Confidencial", "Listo para mandar"]);
+  await axe();
+  await shots(page, "home-rings");
+});
+
+test("make, edit and delete a ring", async ({ page, axe }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Nuevo ring" }).click();
+  await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeFocused();
+  await axe();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.getByText("Poné un nombre.")).toBeVisible();
+  await expect(page.getByLabel("Nombre")).toBeFocused();
+  await page.getByLabel("Nombre").fill("Facturas");
+
+  const add = async (tool: string) => {
+    await page.getByLabel("Agregar un paso").selectOption({ label: tool });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  };
+  await add("Comprimir PDF");
+  await page.getByRole("radio", { name: "Fuerte, archivo más chico" }).check();
+  await add("Proteger PDF");
+  await expect(page.getByText("Contraseña nueva: te la pedimos")).toBeVisible();
+  await expect(page.getByLabel("Agregar un paso")).toBeHidden();
+  await expect(page.getByText("Después de Proteger PDF no puede ir otro paso.")).toBeVisible();
+  await axe();
+  await shots(page, "editor");
+
+  // Protect first: the next step cannot follow it.
+  await page.getByRole("button", { name: "Subir el paso 2, Proteger PDF" }).click();
+  await expect(page.getByRole("button", { name: "Subir el paso 2, Comprimir PDF" })).toBeVisible();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.getByText("Este paso no puede ir acá.")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("Hay un paso en un lugar que no sirve.");
+  await page.getByRole("button", { name: "Bajar el paso 1, Proteger PDF" }).click();
+  await expect(page.getByRole("radio", { name: "Fuerte, archivo más chico" })).toBeChecked();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «Facturas».");
+  await rings(page).getByRole("button", { name: "Ver más (5)" }).click();
+
+  await rings(page).getByRole("button", { name: "Facturas" }).click();
+  await expect(page.getByText("Comprimir PDF → Proteger PDF")).toBeVisible();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Editar ring" })).toBeVisible();
+  await page.getByLabel("Nombre").fill("Facturas del mes");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Facturas del mes", level: 1 })).toBeVisible();
+
+  // A preset can change too.
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  await expect(page.getByRole("dialog", { name: "¿Borrar «Confidencial»?" })).toBeVisible();
+  await axe();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Borrar", exact: true }).click();
+  await expect(page.locator("#notice")).toHaveText("Borraste «Confidencial».");
+  await expect(rings(page).getByRole("button", { name: "Confidencial" })).toHaveCount(0);
+});
+
+test("run a ring: the app asks for the passwords at the start, and shows only the final files", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "lento.pdf");
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await expect(page.getByText("Quitar metadatos → Proteger PDF")).toBeVisible();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByText("Escribí una contraseña.")).toBeVisible();
+  await axe();
+  await page.getByLabel("Contraseña nueva").fill("secreta");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("progressbar", { name: "Confidencial" })).toBeVisible();
+  await axe();
+  await shots(page, "ring-running");
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator(".outcome li")).toHaveText(["lento-protect.pdf"]);
+
+  // A locked input: its password is a field of the form.
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await choose(page, "protegido.pdf", "b.pdf");
+  await rings(page).getByRole("button", { name: "Ver más (4)" }).click();
+  await rings(page).getByRole("button", { name: "Listo para mandar" }).click();
+  await page.getByLabel("Contraseña de protegido.pdf").fill("1234");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-compress.pdf"]);
+  await expect(page.locator("dialog")).toHaveCount(0);
+  await axe();
+
+  // A chain without a ring: the new file goes to the home screen.
+  await page.getByRole("button", { name: "Seguir con otra herramienta" }).click();
+  await expect(page.locator(".drop")).toContainText("protegido-compress.pdf");
+});
+
+test("the mini window: a ring without a password runs there, a ring with a password opens the main window", async ({ page, axe }) => {
+  await page.setViewportSize({ width: 360, height: 440 });
+  await page.goto("/mini.html");
+  await drag(page, "drop", "a.pdf");
+  await expect(page.getByRole("heading", { name: "My Rings" })).toBeVisible();
+  await axe();
+  await page.getByRole("button", { name: "Compartir sin rastros" }).click();
+  await expect(page.getByRole("button", { name: "Mostrar en la carpeta" })).toBeVisible();
+  await expect(page.locator(".drop")).toContainText("a-compress.pdf");
+
+  await page.getByRole("button", { name: "Otros archivos" }).click();
+  await drag(page, "drop", "a.pdf");
+  await page.getByRole("button", { name: "Confidencial" }).click();
+  await expect(page.getByRole("heading", { name: "Soltá tus archivos" })).toBeVisible();
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Confidencial", level: 1 })).toBeVisible();
+  await expect(page.getByLabel("Contraseña nueva")).toBeVisible();
+  await expect(page.locator(".files .name")).toHaveText(["a.pdf"]);
+});
+
+test("the mini window: the states of its actions are readable, the most probable first", async ({ page, axe }) => {
+  await page.setViewportSize({ width: 360, height: 440 });
+  const state = async (name: string, files: string[], noRings = false) => {
+    await page.evaluate((empty) => (empty ? localStorage.setItem("rings", "[]") : localStorage.removeItem("rings")), noRings);
+    await page.goto("/mini.html");
+    await drag(page, "drop", ...files);
+    await expect(page.locator(".tools button").first()).toBeVisible();
+    // One scroll area that starts with a complete row, and the files are still visible.
+    const list = (await page.locator(".tools").boundingBox())!;
+    const first = (await page.locator(".tools button").first().boundingBox())!;
+    expect(first.y).toBeGreaterThanOrEqual(list.y);
+    expect(list.y + list.height).toBeLessThanOrEqual(440);
+    const ring = (await page.locator("main canvas").boundingBox())!;
+    expect(list.y).toBeGreaterThanOrEqual(ring.y + ring.height);
+    expect(first.height).toBeGreaterThanOrEqual(44);
+    await expect(page.getByRole("button", { name: "Otros archivos" })).toBeInViewport();
+    await axe();
+    // The full ring burns, also in the small ring. The fire needs some frames to grow after the start of the page.
+    const lit = () => page.locator("main canvas").evaluate((canvas: HTMLCanvasElement) => {
+      const data = canvas.getContext("2d")!.getImageData(0, 0, 56, 56).data;
+      return data.filter((value, i) => i % 4 === 0 && value > 200 && data[i + 1]! > 100).length;
+    });
+    await expect.poll(lit).toBeGreaterThan(350);
+    await page.screenshot({ path: `.review-shots/mini-${name}-360x440.png` });
+  };
+
+  await page.goto("/mini.html");
+  await state("one-tool", ["informe.docx"]);
+  await expect(page.locator(".tools button")).toHaveText(["A Markdown"]);
+  await expect(page.locator("main")).not.toHaveClass("compact");
+
+  await state("many-tools", ["a.pdf"], true);
+  await expect(page.locator("main")).toHaveClass("compact");
+  await expect(page.getByRole("heading", { name: "My Rings" })).toHaveCount(0);
+
+  await state("tools-and-rings", ["a.pdf"]);
+  const names = await page.locator(".tools :is(button, h2)").allTextContents();
+  expect(names.slice(0, 6)).toEqual(["Comprimir PDF", "Dividir PDF", "Ordenar páginas", "My Rings", "Compartir sin rastros", "Confidencial"]);
+  expect(names[6]).toBe("Más herramientas");
+
+  await state("rings-only", ["soloring.pdf"]);
+  await expect(page.locator(".tools .cta")).toHaveText("Compartir sin rastros");
 });

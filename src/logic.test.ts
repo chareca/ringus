@@ -3,7 +3,9 @@ import cargo from "../src-tauri/Cargo.toml?raw";
 import { version } from "../package.json";
 import en from "./en.json";
 import es from "./es.json";
-import { tools } from "./mock";
+import type { Ring } from "./contract";
+import { nextTools, tools } from "./mock";
+import { badStep, chain, move, secrets, shown } from "./rings";
 import { arrangement, formatPages, parsePages, togglePage } from "./pages";
 import { createFire } from "./fire";
 import { shorten } from "./dom";
@@ -73,4 +75,33 @@ test("the two languages have the same texts, also for each tool and option", () 
       for (const choice of option.choices ?? []) expect(es).toHaveProperty([`choice.${option.id}.${choice}`]);
     }
   }
+});
+
+const ring = (id: string, ...steps: string[]): Ring => ({ id, name: id, steps: steps.map((tool) => ({ tool, options: {} })) });
+
+test("a ring step that cannot follow the steps before it is the bad step", async () => {
+  const next = async (before: string[]) => nextTools([], before);
+  expect(await badStep(ring("a", "merge", "compress", "protect").steps, next)).toBe(-1);
+  expect(await badStep(ring("b", "protect", "compress").steps, next)).toBe(1);
+  expect(await badStep(ring("c", "compress", "unlock").steps, next)).toBe(1);
+});
+
+test("the mock: next_tools follows the files of each step", () => {
+  expect(nextTools(["/a.pdf"], [])).not.toContain("merge");
+  expect(nextTools(["/a.jpg", "/b.jpg"], ["image_to_pdf"])).toContain("compress");
+  expect(nextTools(["/a.pdf"], ["to_markdown"])).toEqual([]);
+});
+
+test("a ring asks for its passwords, and each step gets only its own", () => {
+  const secret = { id: "secret", name: "S", steps: [{ tool: "clean", options: {} }, { tool: "protect", options: {} }] };
+  expect(secrets(secret, tools).map((option) => option.id)).toEqual(["new_password"]);
+  expect(chain(secret, tools, { new_password: "x" })).toEqual({ first: { tool: "clean", options: {} }, rest: [{ tool: "protect", options: { new_password: "x" } }] });
+});
+
+test("My Rings shows 3 rings, the rings that fit first, and all of them on request", () => {
+  const list = ["a", "b", "c", "d", "e"].map((id) => ring(id));
+  const active = (one: Ring) => ["d", "e"].includes(one.id);
+  expect(shown(list, active, false).map((one) => one.id)).toEqual(["d", "e", "a"]);
+  expect(shown(list, active, true)).toHaveLength(5);
+  expect(move(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
 });

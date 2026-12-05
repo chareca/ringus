@@ -12,9 +12,23 @@ main { display: flex; flex-direction: column; align-items: center; justify-conte
 .big-ring .center { width: 336px; margin: 0; }
 .big-ring .drop { font-size: 17px; gap: 8px; }
 .big-ring .big { font-size: 26px; }
-.tools { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; width: 100%; padding: 6px; min-height: 0; overflow-y: auto; }
+/* One scroll area. Its children keep their height, so the first row is always complete. */
+.tools { display: flex; flex-direction: column; gap: 18px; width: 100%; padding: 6px; min-height: 0; overflow-y: auto; }
+.set { flex: none; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .tools .cta, .tools .secondary { min-height: 44px; padding: 6px; }
-.tools .cta, .tools .secondary:last-child:nth-child(even) { grid-column: 1 / -1; }
+.set .cta, .set .secondary:last-child:nth-child(even), .set h2, .rings .secondary { grid-column: 1 / -1; }
+.set h2 { font-size: 17px; text-align: left; }
+
+/* Many actions: a small ring with the text at its side. */
+main.compact { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); place-content: stretch; place-items: stretch; gap: 10px; padding-top: 4px; }
+.compact .top { display: flex; align-items: center; gap: 10px; padding: 0 4px; }
+.compact .center { width: 112px; margin: 0; }
+.compact .ring::after { display: none; } /* At 2 px for each pixel, the gaps would hide the fire. */
+/* The text of the ring, at its side. */
+.compact .info { position: relative; inset: auto; flex: 1; align-items: flex-start; gap: 2px; min-width: 0; text-align: left; }
+.compact .info .link { margin-left: -8px; }
+.compact .tools { padding-top: 8px; }
+.over .compact .info::after { font-size: 20px; }
 
 /* Files are above the window: the text in the ring changes. */
 .over .drop > * { visibility: hidden; }

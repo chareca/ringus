@@ -1,5 +1,5 @@
 import { backend } from "./backend";
-import type { ErrorCode, Tool } from "./contract";
+import type { ErrorCode, Step, Tool } from "./contract";
 import { t } from "./i18n";
 
 export type Failure = { files: string[]; code: ErrorCode };
@@ -11,11 +11,15 @@ export function toCode(error: unknown): ErrorCode {
   return "internal";
 }
 
-/** Runs the tool: one time for all the files (joins), or one time for each file. A failure does not stop the other files. */
+/**
+ * Runs the tool: one time for all the files (joins), or one time for each file. A failure does not stop the other files.
+ * rest: the next tools of a ring (Job.then). Then Rust gets all the files in one job.
+ */
 export function start(job: {
   tool: Tool;
   files: string[];
   options: Record<string, string>;
+  rest?: Step[];
   outputDir?: string;
   progress: (ratio: number, group: string[]) => void;
   /** Adds the password, if the files need one. */
@@ -23,7 +27,7 @@ export function start(job: {
 }) {
   // The setting "Files". "" is the folder of the original.
   const outputDir = job.outputDir ?? (localStorage.getItem("folder") || undefined);
-  const groups = job.tool.joins ? [job.files] : job.files.map((file) => [file]);
+  const groups = job.tool.joins || job.rest ? [job.files] : job.files.map((file) => [file]);
   const open = job.open ?? ((_: string[], call: Call) => call());
   let id = "";
   let stopped = false;
@@ -40,7 +44,8 @@ export function start(job: {
         outputs.push(...(await open(group, (password) => {
           id = crypto.getRandomValues(new Uint32Array(4)).join("-");
           return backend.run(
-            { id, tool: job.tool.id, inputs: group, options: job.options, password, outputDir },
+            // oxlint-disable-next-line unicorn/no-thenable -- The contract names the field "then". It is a list, not a function.
+            { id, tool: job.tool.id, inputs: group, options: job.options, password, outputDir, then: job.rest },
             (p) => job.progress((i + p.done / (p.total || 1)) / groups.length, group),
           ).catch((error: unknown) => {
             throw stopped ? "cancelled" : error; // Do not ask for a password after a cancel.

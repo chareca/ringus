@@ -3,7 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { Handoff, Inspection, Job, Progress, Tool } from "./contract";
+import type { Handoff as Sent, Inspection, Job, Progress, Ring, Tool } from "./contract";
+
+/** ring: the ID of a ring for the main window. Then tool is null. TODO: the contract does not have this field yet. */
+export type Handoff = Sent & { ring?: string };
 
 const tauri = {
   listTools: () => invoke<Tool[]>("list_tools"),
@@ -18,6 +21,10 @@ const tauri = {
     return invoke<string[]>("run", { job, progress });
   },
   cancel: (id: string) => invoke<void>("cancel", { id }),
+  nextTools: (paths: string[], steps: string[]) => invoke<string[]>("next_tools", { paths, steps }),
+  listRings: () => invoke<Ring[]>("list_rings"),
+  saveRing: (ring: Ring) => invoke<Ring>("save_ring", { ring }),
+  deleteRing: (id: string) => invoke<void>("delete_ring", { id }),
   pageCount: (path: string, password?: string) => invoke<number>("page_count", { path, password }),
   preview: (path: string, page: number, password?: string) => invoke<ArrayBuffer>("preview", { path, page, password }),
   pickFiles: async () => (await open({ multiple: true })) ?? [],

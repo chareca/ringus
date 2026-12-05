@@ -2,9 +2,10 @@
 // "protegido" needs the password 1234, "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
 // "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
 // The address "/?tarde" has a slow list of tools.
-// "sinprograma" does not find markitdown.
-import type { Backend } from "./backend";
-import type { ErrorCode, FileInfo, Handoff, Option, Tool } from "./contract";
+// "sinprograma" does not find markitdown. "soloring" gets no tools, only rings (a state of the mini window).
+// The rings stay in the localStorage of the browser, so that the two windows see the same rings.
+import type { Backend, Handoff } from "./backend";
+import type { ErrorCode, FileInfo, Option, Ring, Tool } from "./contract";
 
 const choice = (id: string, ...choices: string[]): Option => ({ id, kind: "choice", choices, required: false });
 const pages = (required = false): Option => ({ id: "pages", kind: "pages", required });
@@ -25,6 +26,8 @@ export const tools: Tool[] = [
   tool("to_markdown", "convert", [], { quick: true }),
   tool("protect", "security", [{ id: "new_password", kind: "password", required: true }]),
   tool("unlock", "security"),
+  tool("clean", "security", [], { quick: true }),
+  tool("restrict", "security", [choice("print", "no", "yes"), choice("copy", "no", "yes"), choice("edit", "no", "yes"), { id: "owner_password", kind: "password", required: true }]),
 ];
 
 const fail = (code: ErrorCode) => Promise.reject(code);
@@ -56,11 +59,48 @@ const RULES: { id: string; kinds?: FileInfo["kind"][]; locked?: boolean; min?: n
   { id: "remove", max: 1 },
   { id: "protect", locked: false },
   { id: "repair" },
+  { id: "clean", kinds: ["pdf", "image"], locked: false },
+  { id: "restrict", locked: false },
 ];
 const fitting = (files: FileInfo[]) =>
   RULES.filter(({ kinds = ["pdf"], locked, min = 1, max = Infinity }) =>
     files.length >= min && files.length <= max && files.every((file) => kinds.includes(file.kind) && (locked ?? file.locked) === file.locked),
   ).map((rule) => rule.id);
+
+const LAST = ["protect", "restrict", "to_markdown"];
+
+/** The files after a step. A tool that joins makes one PDF. */
+function after(files: FileInfo[], step: string): FileInfo[] {
+  if (tools.find((item) => item.id === step)?.joins) return [{ path: "joined.pdf", kind: "pdf", locked: false }];
+  const kind = step === "pdf_to_image" ? "image" : "pdf";
+  return files.map((file) => ({ ...file, kind, locked: false }));
+}
+
+/** The command next_tools. Without files (the ring editor) only the rules of the order apply. */
+export function nextTools(paths: string[], steps: string[]) {
+  if (steps.some((step) => LAST.includes(step))) return [];
+  const ids = paths.length ? fitting(steps.reduce(after, paths.map(info))) : RULES.map((rule) => rule.id);
+  return ids.filter((id) => !(steps.length && id === "unlock"));
+}
+
+const step = (tool: string, options: Record<string, string> = {}) => ({ tool, options });
+const PRESETS: Ring[] = [
+  { id: "ready", name: "Listo para mandar|Ready to send", steps: [step("merge"), step("compress", { level: "medium" })] },
+  { id: "photos", name: "Fotos a PDF liviano|Photos to a light PDF", steps: [step("image_to_pdf", { size: "fit", margin: "none" }), step("compress", { level: "high" })] },
+  { id: "traces", name: "Compartir sin rastros|Share without traces", steps: [step("clean"), step("compress", { level: "medium" })] },
+  { id: "secret", name: "Confidencial|Confidential", steps: [step("clean"), step("protect")] },
+];
+
+function rings(): Ring[] {
+  const saved = localStorage.getItem("rings");
+  if (saved) return JSON.parse(saved);
+  const es = navigator.language.startsWith("es");
+  return PRESETS.map((ring) => ({ ...ring, name: ring.name.split("|")[es ? 0 : 1]! }));
+}
+const keep = (list: Ring[]) => localStorage.setItem("rings", JSON.stringify(list));
+
+/** The ring fits the files: each step can follow the steps before it. */
+const fits = (paths: string[], ring: Ring) => ring.steps.every((one, i) => nextTools(paths, ring.steps.slice(0, i).map((s) => s.tool)).includes(one.tool));
 
 const handoffs = (): Handoff[] => JSON.parse(localStorage.getItem("handoff") ?? "[]");
 
@@ -73,7 +113,7 @@ export const mock: Backend = {
     if (paths.length > 1000) return fail("unsupported_file");
     const files = paths.map(info);
     if (paths.some((path) => path.includes("tarde"))) await wait(700);
-    return { files, tools: files.length ? fitting(files) : [] };
+    return { files, tools: files.length && !paths.some((path) => path.includes("soloring")) ? fitting(files) : [], rings: files.length ? rings().filter((ring) => fits(paths, ring)).map((ring) => ring.id) : [] };
   },
   // The two windows are two pages of the same browser.
   async openMain(handoff) {
@@ -84,8 +124,8 @@ export const mock: Backend = {
   async takeHandoff() {
     const all = handoffs();
     localStorage.setItem("handoff", "[]");
-    const tool = all.every((one) => one.tool === all[0]!.tool) ? all[0]?.tool : null;
-    return { tool: tool ?? null, paths: all.flatMap((one) => one.paths) };
+    const same = (key: "tool" | "ring") => (all.every((one) => one[key] === all[0]![key]) ? all[0]?.[key] : undefined);
+    return { tool: same("tool") ?? null, ring: same("ring") ?? undefined, paths: all.flatMap((one) => one.paths) };
   },
   async onHandoff(receive) {
     addEventListener("storage", (event) => event.key === "handoff" && receive());
@@ -94,8 +134,13 @@ export const mock: Backend = {
     if (job.inputs[0]!.includes("tarde")) await wait(700);
     const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);
     if (code && job.tool !== "repair") return fail(code);
-    const options = tools.find((item) => item.id === job.tool)!.options.map((option) => option.id);
-    if (Object.keys(job.options).some((id) => !options.includes(id))) return fail("invalid_option");
+    const steps = [{ tool: job.tool, options: job.options }, ...(job.then ?? [])];
+    for (const one of steps) {
+      const options = tools.find((item) => item.id === one.tool)!.options;
+      if (Object.keys(one.options).some((id) => !options.some((option) => option.id === id))) return fail("invalid_option");
+      if (options.some((option) => option.kind === "password" && option.required && !one.options[option.id])) return fail("invalid_option");
+    }
+    const last = steps.at(-1)!.tool;
     if (job.inputs[0]!.includes("lectura") && !job.outputDir) return fail("cannot_write");
     if (job.inputs[0]!.includes("sinprograma") && job.tool === "to_markdown") return fail("missing_program");
     const total = job.inputs[0]!.includes("lento") ? 200 : 10;
@@ -104,8 +149,22 @@ export const mock: Backend = {
       onProgress({ done, total });
       await wait(50);
     }
-    return [(job.outputDir ? `${job.outputDir}/${job.inputs[0]!.split("/").pop()}` : job.inputs[0]!).replace(/\.\w+$/, job.tool === "to_markdown" ? ".md" : `-${job.tool}.pdf`)];
+    const joined = steps.some((one) => tools.find((item) => item.id === one.tool)!.joins);
+    return (joined ? job.inputs.slice(0, 1) : job.inputs).map((input) =>
+      (job.outputDir ? `${job.outputDir}/${input.split("/").pop()}` : input).replace(/\.\w+$/, last === "to_markdown" ? ".md" : `-${last}.pdf`));
   },
+  nextTools: async (paths, steps) => nextTools(paths, steps),
+  listRings: async () => rings(),
+  async saveRing(ring) {
+    const known = (one: Ring["steps"][number]) => tools.find((item) => item.id === one.tool)?.options.filter((option) => option.kind !== "password");
+    const bad = !ring.name.trim() || !ring.steps.length || ring.steps.some((one) => !known(one) || Object.keys(one.options).some((id) => !known(one)!.some((option) => option.id === id)));
+    if (bad || !fits([], ring)) return fail("invalid_option");
+    const saved = { ...ring, id: ring.id || crypto.randomUUID() };
+    const list = rings();
+    keep(list.some((one) => one.id === saved.id) ? list.map((one) => (one.id === saved.id ? saved : one)) : [...list, saved]);
+    return saved;
+  },
+  deleteRing: async (id) => keep(rings().filter((one) => one.id !== id)),
   cancel: async (id) => void cancelled.add(id),
   async pageCount(path, password) {
     if (path.includes("hojas")) await wait(700);
