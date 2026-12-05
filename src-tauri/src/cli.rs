@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::{
     jobs::Jobs,
-    tools::{self, ErrorCode, Job, TOOLS, Tool},
+    tools::{self, ErrorCode, Job, Step, TOOLS, Tool},
 };
 
 #[derive(Default)]
@@ -19,10 +19,17 @@ struct Args {
     command: String,
     files: Vec<String>,
     options: HashMap<String, String>,
+    /// The next steps of a chain: `+ tool --option value`.
+    then: Vec<Step>,
+    /// The name of a ring, for `ringus ring`.
+    ring: Option<String>,
     folder: Option<String>,
     json: bool,
     password_stdin: bool,
 }
+
+/// Commands that are not tools.
+const COMMANDS: [&str; 4] = ["tools", "inspect", "rings", "ring"];
 
 /// Exit codes: 0 is correct, 1 is an error in the job, 2 is an incorrect command.
 pub fn main(args: Vec<std::ffi::OsString>, jobs: &Jobs) -> ExitCode {
@@ -76,28 +83,51 @@ fn parse(args: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
             "--json" => result.json = true,
             "--password-stdin" => result.password_stdin = true,
             "-o" => result.folder = Some(absolute(&value()?)?),
+            "+" if tools::find(&result.command).is_some() => result.then.push(Step {
+                tool: String::new(),
+                options: HashMap::new(),
+            }),
+            "+" => return Err("A chain starts with a tool.".into()),
             _ if arg.starts_with("--") => {
                 let id = &arg[2..];
-                let option = tools::find(&result.command)
+                let tool = result
+                    .then
+                    .last()
+                    .map_or(&result.command, |step| &step.tool);
+                let option = tools::find(tool)
                     .and_then(|tool| tool.options.iter().find(|option| option.id == id))
                     .filter(|option| option.kind != "password")
                     .ok_or(format!("The option {arg} does not exist here."))?;
-                result.options.insert(option.id.into(), value()?);
+                let options = match result.then.last_mut() {
+                    Some(step) => &mut step.options,
+                    None => &mut result.options,
+                };
+                options.insert(option.id.into(), value()?);
             }
             _ if arg.starts_with('-') => return Err(format!("The option {arg} does not exist.")),
             _ if result.command.is_empty() => {
-                if !["tools", "inspect"].contains(&arg.as_str()) && tools::find(&arg).is_none() {
+                if !COMMANDS.contains(&arg.as_str()) && tools::find(&arg).is_none() {
                     return Err(format!("The tool \"{arg}\" does not exist."));
                 }
                 result.command = arg;
             }
+            _ if result.then.last().is_some_and(|step| step.tool.is_empty()) => {
+                if tools::find(&arg).is_none() {
+                    return Err(format!("The tool \"{arg}\" does not exist."));
+                }
+                result.then.last_mut().unwrap().tool = arg;
+            }
+            _ if !result.then.is_empty() => {
+                return Err("Write the files after the first tool.".into());
+            }
+            _ if result.command == "ring" && result.ring.is_none() => result.ring = Some(arg),
             _ => result.files.push(absolute(&arg)?),
         }
     }
-    if result.command.is_empty() {
+    if result.command.is_empty() || result.then.iter().any(|step| step.tool.is_empty()) {
         return Err("Write the name of a tool.".into());
     }
-    if result.command != "tools" && result.files.is_empty() {
+    if !["tools", "rings"].contains(&result.command.as_str()) && result.files.is_empty() {
         return Err("Write the name of a file.".into());
     }
     Ok(Some(result))
@@ -111,14 +141,46 @@ fn absolute(path: &str) -> Result<String, String> {
 }
 
 fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
-    let Some(tool) = tools::find(&args.command) else {
-        if args.command == "tools" {
+    let mut steps = args.then.clone();
+    match args.command.as_str() {
+        "tools" => {
             return Ok(if args.json {
                 json!(TOOLS).to_string()
             } else {
                 list()
             });
         }
+        "rings" => {
+            let rings = jobs.list_rings()?;
+            if args.json {
+                return Ok(json!(rings).to_string());
+            }
+            let line = |ring: &tools::Ring| {
+                let steps: Vec<_> = ring.steps.iter().map(|step| step.tool.as_str()).collect();
+                format!("{}\t{}\n", ring.name, steps.join(" + "))
+            };
+            return Ok(rings.iter().map(line).collect());
+        }
+        "ring" => {
+            let name = args.ring.as_deref().unwrap_or_default().to_lowercase();
+            let ring = jobs.list_rings()?.into_iter();
+            let mut ring = ring.filter(|ring| ring.name.to_lowercase() == name);
+            steps = ring.next().ok_or(ErrorCode::InvalidOption)?.steps;
+        }
+        _ => {}
+    }
+    let first = match args.command.as_str() {
+        "ring" => steps.remove(0),
+        "inspect" => Step {
+            tool: String::new(),
+            options: HashMap::new(),
+        },
+        tool => Step {
+            tool: tool.into(),
+            options: args.options.clone(),
+        },
+    };
+    if tools::find(&first.tool).is_none() {
         let found = jobs.inspect(args.files.clone())?;
         if args.json {
             return Ok(json!(found).to_string());
@@ -134,22 +196,44 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
         return Ok(found.files.iter().map(line).collect::<String>()
             + "tools\t"
             + &found.tools.join(" "));
-    };
+    }
 
     let mut job = Job {
         id: String::new(),
-        tool: args.command.clone(),
+        tool: first.tool,
         inputs: args.files.clone(),
-        options: args.options.clone(),
+        options: first.options,
         password: None,
         output_dir: args.folder.clone(),
+        then: (!steps.is_empty()).then_some(steps),
     };
-    if let Some(option) = tool.options.iter().find(|option| option.kind == "password") {
-        job.options.insert(
-            option.id.into(),
-            new_password(|question| password(args, question), args.password_stdin)?,
-        );
-    } else if args.password_stdin {
+    // Each step with a password option asks for its own password, in the sequence of the steps.
+    let mut asked = false;
+    let then = job
+        .then
+        .iter_mut()
+        .flatten()
+        .map(|step| (&step.tool, &mut step.options));
+    for (tool, options) in std::iter::once((&job.tool, &mut job.options)).chain(then) {
+        let tool: &Tool = tools::find(tool).ok_or(ErrorCode::InvalidOption)?;
+        for option in tool
+            .options
+            .iter()
+            .filter(|option| option.kind == "password")
+        {
+            let question = match option.id {
+                "owner_password" => "New owner password: ",
+                _ => "New password: ",
+            };
+            let ask = |question: &str| password(args, question);
+            options.insert(
+                option.id.into(),
+                new_password(question, ask, args.password_stdin)?,
+            );
+            asked = true;
+        }
+    }
+    if args.password_stdin && !asked {
         job.password = Some(password(args, "")?);
     }
     let start = |job: Job| {
@@ -202,12 +286,13 @@ fn password(args: &Args, question: &str) -> Result<String, ErrorCode> {
 
 /// An error in a hidden password locks the new file, so ask for it two times.
 fn new_password(
+    question: &str,
     mut ask: impl FnMut(&str) -> Result<String, ErrorCode>,
     once: bool,
 ) -> Result<String, ErrorCode> {
     loop {
-        let password = ask("New password: ")?;
-        if once || password == ask("Repeat the new password: ")? {
+        let password = ask(question)?;
+        if once || password == ask("Repeat: ")? {
             return Ok(password);
         }
         eprintln!("The passwords are different.");
@@ -218,11 +303,11 @@ fn new_password(
 fn a_new_password_needs_two_equal_answers() {
     let mut answers = ["a", "b", "c", "c", "d"].into_iter();
     assert_eq!(
-        new_password(|_| Ok(answers.next().unwrap().into()), false),
+        new_password("", |_| Ok(answers.next().unwrap().into()), false),
         Ok("c".into())
     );
     assert_eq!(
-        new_password(|_| Ok(answers.next().unwrap().into()), true),
+        new_password("", |_| Ok(answers.next().unwrap().into()), true),
         Ok("d".into())
     );
 }
@@ -309,6 +394,9 @@ fn help() -> String {
 Usage:
   ringus                                   open the app
   ringus <tool> <files...> [options]       run a tool
+  ringus <tool> <files...> + <tool> ...    run a chain: each tool uses the files of the previous tool
+  ringus ring \"<name>\" <files...>        run a saved ring
+  ringus rings                             show the saved rings
   ringus inspect <files...>                show the tools that fit the files
   ringus tools                             show all the tools
 

@@ -26,6 +26,10 @@ fn main() {
         "open_main",
         "set_busy",
         "take_handoff",
+        "next_tools",
+        "list_rings",
+        "save_ring",
+        "delete_ring",
     ]);
     // Windows: a debug build of MuPDF uses the dynamic C++ runtime, and the linker does not accept the two of them.
     // The release has the static one, so that the user installs nothing.

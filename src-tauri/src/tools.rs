@@ -87,12 +87,35 @@ pub struct FileInfo {
     pub path: String,
     pub kind: Kind,
     pub locked: bool,
+    /// The file opens without a password, but it has restrictions. The owner password removes them (unlock).
+    #[serde(skip)]
+    pub restricted: bool,
+    /// An image that clean cannot clean: GIF, TIFF or BMP.
+    #[serde(skip)]
+    pub other_image: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Inspection {
     pub files: Vec<FileInfo>,
     pub tools: Vec<&'static str>,
+    pub rings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub tool: String,
+    pub options: HashMap<String, String>,
+}
+
+/// A saved chain. Its steps never contain a password.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ring {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<Step>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -104,6 +127,9 @@ pub struct Job {
     pub options: HashMap<String, String>,
     pub password: Option<String>,
     pub output_dir: Option<String>,
+    /// The next steps of a chain. Each step uses the files of the previous step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<Vec<Step>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,6 +139,12 @@ pub struct Progress {
 }
 
 pub const MAX_FILES: usize = 1000;
+/// The maximum number of steps in a chain.
+pub const MAX_STEPS: usize = 10;
+/// These tools are only the last step of a chain.
+/// The maximum number of characters in the name of a ring.
+pub const MAX_NAME: usize = 60;
+const LAST: [&str; 3] = ["protect", "restrict", "to_markdown"];
 const MAX_BYTES: u64 = 2 << 30;
 const MAX_PAGES: usize = 100_000;
 
@@ -163,7 +195,10 @@ pub static TOOLS: &[Tool] = &[
     Tool { id: "extract", suffix: "extracted", options: &[text("pages", "pages", true)], count: (1, 1), ..BASE },
     Tool { id: "remove", suffix: "pages-removed", options: &[text("pages", "pages", true)], count: (1, 1), ..BASE },
     Tool { id: "protect", family: "security", suffix: "protected", options: &[text("new_password", "password", true)], locked: Some(false), ..BASE },
+    Tool { id: "restrict", family: "security", suffix: "restricted", locked: Some(false),
+        options: &[choice("print", &["no", "yes"]), choice("copy", &["no", "yes"]), choice("edit", &["no", "yes"]), text("owner_password", "password", true)], ..BASE },
     Tool { id: "repair", family: "optimize", quick: true, suffix: "repaired", ..BASE },
+    Tool { id: "clean", family: "security", quick: true, suffix: "cleaned", accepts: &[Kind::Pdf, Kind::Image], ..BASE },
 ];
 
 pub fn find(id: &str) -> Option<&'static Tool> {
@@ -247,6 +282,13 @@ fn is_html_or_table(head: &[u8]) -> bool {
     })
 }
 
+/// JPEG and PNG: the image types that clean cleans.
+pub fn cleanable(path: &Path) -> bool {
+    let mut head = [0; 4];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut head));
+    read.is_ok() && (head.starts_with(b"\xFF\xD8") || head == *b"\x89PNG")
+}
+
 pub fn check_file(path: &str, accepts: &[Kind]) -> Result<(), ErrorCode> {
     let path = Path::new(path);
     if !accepts.contains(&kind(path)) {
@@ -272,14 +314,204 @@ fn valid_password(password: &str) -> bool {
 
 /// The IDs of the tools that fit all the files.
 pub fn fitting(files: &[FileInfo]) -> Vec<&'static str> {
-    let fits = |tool: &&Tool| {
-        (tool.count.0..=tool.count.1).contains(&files.len())
-            && files.iter().all(|file| {
-                tool.accepts.contains(&file.kind)
-                    && tool.locked.is_none_or(|locked| locked == file.locked)
-            })
+    if files.is_empty() {
+        return Vec::new();
+    }
+    next_tools(files, &[] as &[&str]).unwrap_or_default()
+}
+
+/// The tools that can follow these steps. Without files (the editor of a ring): the tools that can follow
+/// for some files. None: the steps do not fit the files, or their order is not permitted.
+pub fn next_tools(files: &[FileInfo], steps: &[impl AsRef<str>]) -> Option<Vec<&'static str>> {
+    let starts = if files.is_empty() {
+        Files::starts()
+    } else {
+        vec![Files::of(files)]
     };
-    TOOLS.iter().filter(fits).map(|tool| tool.id).collect()
+    let after: Vec<_> = starts
+        .into_iter()
+        .filter_map(|files| files.after(steps))
+        .collect();
+    if after.is_empty() {
+        return None;
+    }
+    if steps.len() >= MAX_STEPS
+        || steps
+            .last()
+            .is_some_and(|step| LAST.contains(&step.as_ref()))
+    {
+        return Some(Vec::new());
+    }
+    let tools = TOOLS
+        .iter()
+        .filter(|tool| after.iter().any(|files| files.fits(tool)));
+    let tools = tools.filter(|tool| steps.is_empty() || tool.id != "unlock");
+    let mut tools: Vec<_> = tools.map(|tool| tool.id).collect();
+    // For a file with restrictions, unlock is possible, but it is not the most probable tool.
+    if !files.iter().any(|file| file.locked)
+        && tools.first() == Some(&"unlock")
+        && !files.is_empty()
+    {
+        tools.rotate_left(1);
+    }
+    Some(tools)
+}
+
+/// True if the steps of the ring can follow each other for these files.
+pub fn ring_fits(files: &[FileInfo], ring: &Ring) -> bool {
+    let steps: Vec<_> = ring.steps.iter().map(|step| step.tool.as_str()).collect();
+    Files::of(files).after(&steps).is_some()
+}
+
+/// unlock is only the first step. protect, restrict and to_markdown are only the last step.
+fn in_order(steps: &[impl AsRef<str>]) -> bool {
+    let last = steps.len().saturating_sub(1);
+    steps.iter().enumerate().all(|(index, step)| {
+        let step = step.as_ref();
+        (index == 0 || step != "unlock") && (index == last || !LAST.contains(&step))
+    })
+}
+
+/// One file of a step of a chain.
+#[derive(Clone, Copy)]
+struct State {
+    kind: Kind,
+    locked: bool,
+    restricted: bool,
+    other_image: bool,
+}
+
+impl State {
+    const fn new(kind: Kind, locked: bool) -> Self {
+        Self {
+            kind,
+            locked,
+            restricted: false,
+            other_image: false,
+        }
+    }
+
+    fn fits(&self, tool: &Tool) -> bool {
+        let lock = match tool.locked {
+            None => true,
+            // unlock: a locked file, or a file with restrictions.
+            Some(true) => self.locked || self.restricted,
+            // restrict does not replace the restrictions of another person.
+            Some(false) => !self.locked && !(tool.id == "restrict" && self.restricted),
+        };
+        tool.accepts.contains(&self.kind) && lock && !(tool.id == "clean" && self.other_image)
+    }
+}
+
+/// The files of one step of a chain, and their minimum and maximum number.
+struct Files {
+    kinds: Vec<State>,
+    count: (usize, usize),
+}
+
+impl Files {
+    /// The files that a ring can get: PDF files, locked PDF files, images, documents, or PDF files and images.
+    fn starts() -> Vec<Self> {
+        let kinds = [
+            vec![State::new(Kind::Pdf, false)],
+            vec![State::new(Kind::Pdf, true)],
+            vec![State::new(Kind::Image, false)],
+            vec![State::new(Kind::Document, false)],
+            vec![State::new(Kind::Pdf, false), State::new(Kind::Image, false)],
+        ];
+        kinds
+            .into_iter()
+            .map(|kinds| Self {
+                kinds,
+                count: (1, MAX_FILES),
+            })
+            .collect()
+    }
+
+    fn of(files: &[FileInfo]) -> Self {
+        let kinds = files
+            .iter()
+            .map(|file| State {
+                kind: file.kind,
+                locked: file.locked,
+                restricted: file.restricted,
+                other_image: file.other_image,
+            })
+            .collect();
+        Self {
+            kinds,
+            count: (files.len(), files.len()),
+        }
+    }
+
+    fn fits(&self, tool: &Tool) -> bool {
+        tool.count.0 <= self.count.1
+            && self.count.0 <= tool.count.1
+            && self.kinds.iter().all(|file| file.fits(tool))
+    }
+
+    /// The files after these steps. None: a step does not fit.
+    fn after(mut self, steps: &[impl AsRef<str>]) -> Option<Self> {
+        if steps.len() > MAX_STEPS || !in_order(steps) {
+            return None;
+        }
+        for step in steps {
+            let tool = find(step.as_ref()).filter(|tool| self.fits(tool))?;
+            let made = match tool.id {
+                "pdf_to_image" => Kind::Image,
+                "to_markdown" => Kind::Unsupported,
+                _ => Kind::Pdf,
+            };
+            let mut kinds: Vec<_> = self
+                .kinds
+                .iter()
+                .map(|file| {
+                    let kind = if tool.id == "clean" { file.kind } else { made };
+                    let pdf = kind == Kind::Pdf && tool.id != "unlock";
+                    State {
+                        kind,
+                        locked: (file.locked && pdf) || tool.id == "protect",
+                        restricted: (file.restricted && pdf) || tool.id == "restrict",
+                        other_image: file.other_image && tool.id == "clean",
+                    }
+                })
+                .collect();
+            self.count = match tool.id {
+                _ if tool.joins => {
+                    let mut joined = State::new(made, kinds.iter().any(|file| file.locked));
+                    joined.restricted =
+                        made == Kind::Pdf && kinds.iter().any(|file| file.restricted);
+                    kinds = vec![joined];
+                    (1, 1)
+                }
+                "split" | "pdf_to_image" => (self.count.0, MAX_FILES),
+                _ => self.count,
+            };
+            self.kinds = kinds;
+        }
+        Some(self)
+    }
+}
+
+impl Ring {
+    /// The frontend is not trusted, and a person can change the file of the rings.
+    pub fn check(&self) -> Result<(), ErrorCode> {
+        let name = &self.name;
+        let valid_name = !name.trim().is_empty()
+            && name.chars().count() <= MAX_NAME
+            && !name.chars().any(char::is_control);
+        if !valid_name || self.steps.is_empty() || self.steps.len() > MAX_STEPS {
+            return Err(ErrorCode::InvalidOption);
+        }
+        for step in &self.steps {
+            check_options(&step.tool, &step.options, true)?;
+        }
+        let steps: Vec<_> = self.steps.iter().map(|step| step.tool.as_str()).collect();
+        match next_tools(&[], &steps) {
+            Some(_) => Ok(()),
+            None => Err(ErrorCode::InvalidOption),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,42 +556,89 @@ pub fn parse_pages(text: &str) -> Option<Vec<Vec<Page>>> {
         .collect()
 }
 
+/// The value of an option. The first choice is the default.
+fn value<'a>(tool: &str, options: &'a HashMap<String, String>, id: &str) -> &'a str {
+    let default = || {
+        let options = find(tool).map_or(&[][..], |tool| tool.options);
+        options
+            .iter()
+            .find(|option| option.id == id)?
+            .choices
+            .first()
+            .copied()
+    };
+    options
+        .get(id)
+        .map(String::as_str)
+        .or_else(default)
+        .unwrap_or("")
+}
+
+/// The options of one step. A ring has no passwords: the app asks for them when the user runs it.
+fn check_options(
+    tool: &str,
+    options: &HashMap<String, String>,
+    ring: bool,
+) -> Result<&'static Tool, ErrorCode> {
+    let tool = find(tool).ok_or(ErrorCode::InvalidOption)?;
+    let known = |id: &String| {
+        let option = tool.options.iter().find(|option| option.id == id);
+        option.is_some_and(|option| !ring || option.kind != "password")
+    };
+    let valid = |option: &Opt| {
+        let value = value(tool.id, options, option.id);
+        match option.kind {
+            "choice" => option.choices.contains(&value),
+            _ if value.is_empty() => !option.required || (ring && option.kind == "password"),
+            "pages" => parse_pages(value).is_some(),
+            _ => valid_password(value),
+        }
+    };
+    let ranges = value(tool.id, options, "mode") == "ranges";
+    if !options.keys().all(known)
+        || !tool.options.iter().all(valid)
+        || (ranges && value(tool.id, options, "pages").is_empty())
+    {
+        return Err(ErrorCode::InvalidOption);
+    }
+    Ok(tool)
+}
+
 impl Job {
-    /// The value of an option. The first choice is the default.
     pub fn option(&self, id: &str) -> &str {
-        let default = || {
-            let options = find(&self.tool).map_or(&[][..], |tool| tool.options);
-            options
-                .iter()
-                .find(|option| option.id == id)?
-                .choices
-                .first()
-                .copied()
+        value(&self.tool, &self.options, id)
+    }
+
+    /// The tool IDs of all the steps.
+    pub fn tools(&self) -> Vec<&str> {
+        let then = self.then.iter().flatten().map(|step| step.tool.as_str());
+        std::iter::once(self.tool.as_str()).chain(then).collect()
+    }
+
+    /// One job for each step. The next steps get their inputs when the previous step is complete.
+    pub fn steps(&self) -> Vec<Job> {
+        let first = Job {
+            then: None,
+            ..self.clone()
         };
-        self.options
-            .get(id)
-            .map(String::as_str)
-            .or_else(default)
-            .unwrap_or("")
+        let then = self.then.iter().flatten().map(|step| Job {
+            tool: step.tool.clone(),
+            inputs: Vec::new(),
+            options: step.options.clone(),
+            output_dir: None,
+            ..first.clone()
+        });
+        std::iter::once(first.clone()).chain(then).collect()
     }
 
     /// The frontend is not trusted. The worker examines the items that need the content of the PDF.
     pub fn validate(&self) -> Result<&'static Tool, ErrorCode> {
-        let tool = find(&self.tool).ok_or(ErrorCode::InvalidOption)?;
-        let known = |id: &String| tool.options.iter().any(|option| option.id == id);
-        let valid = |option: &Opt| {
-            let value = self.option(option.id);
-            match option.kind {
-                "choice" => option.choices.contains(&value),
-                _ if value.is_empty() => !option.required,
-                "pages" => parse_pages(value).is_some(),
-                _ => valid_password(value),
-            }
-        };
-        if !self.options.keys().all(known)
-            || !tool.options.iter().all(valid)
-            || (self.option("mode") == "ranges" && self.option("pages").is_empty())
-        {
+        let tool = check_options(&self.tool, &self.options, false)?;
+        for step in self.then.iter().flatten() {
+            check_options(&step.tool, &step.options, false)?;
+        }
+        let tools = self.tools();
+        if tools.len() > MAX_STEPS || !in_order(&tools) {
             return Err(ErrorCode::InvalidOption);
         }
         if !(tool.count.0..=tool.count.1).contains(&self.inputs.len()) {

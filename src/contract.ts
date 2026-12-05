@@ -36,7 +36,21 @@ export type FileInfo = {
  * 1 PDF file: no merge. A locked PDF file: unlock is the first tool, and the other tools also
  * work with the password (not protect and to_markdown). An unsupported file: an empty list.
  */
-export type Inspection = { files: FileInfo[]; tools: string[] };
+export type Inspection = {
+  files: FileInfo[];
+  tools: string[];
+  /** The IDs of the rings that fit ALL the files, in the order of list_rings(). */
+  rings: string[];
+};
+
+/** One tool of a chain, with its options. */
+export type Step = { tool: string; options: Record<string, string> };
+
+/**
+ * A saved chain of tools, with a name of the user. The steps never contain a password:
+ * the app asks for the "password" options when the user runs the ring.
+ */
+export type Ring = { id: string; name: string; steps: Step[] };
 
 export type Job = {
   /** A random ID from the frontend, for cancel(). */
@@ -48,12 +62,21 @@ export type Job = {
   password?: string;
   /** Default: the folder of the first input. */
   outputDir?: string;
+  /**
+   * The next tools of a chain. Each one uses the files that the previous tool made. Only the files of the last tool stay.
+   * With `then`, Rust runs each tool for all the inputs (one time for each file, or one time for all of them, as `joins` says),
+   * and `inputs` can have more than one file for each tool.
+   */
+  then?: Step[];
 };
 
 export type Progress = { done: number; total: number };
 
-/** The mini window sends the files to the main window. `tool` is null when the user only opens the app. */
-export type Handoff = { tool: string | null; paths: string[] };
+/**
+ * The mini window sends the files to the main window. `tool` is null when the user only opens the app, or with `ring`.
+ * Rust joins the handoffs as before; a later tool or ring replaces the earlier one.
+ */
+export type Handoff = { tool: string | null; ring?: string; paths: string[] };
 
 /** The text of each error is in es.json and en.json. The Rust code never sends text for the user. */
 export type ErrorCode =
@@ -83,6 +106,13 @@ export type ErrorCode =
  *   Rust hides it and the task continues. The next click on the icon (or the next opening of the app) shows it again.
  *   When the task ends in a hidden window: Rust destroys the window if all was correct. If not, it stays for the user.
  * take_handoff(): Handoff | null              the main window calls it at its start and on the event "handoff"
+ * next_tools({ paths: string[], steps: string[] }): string[]
+ *   The tools that can follow these steps for these files, the most probable first. steps [] gives Inspection.tools.
+ *   paths [] (the ring editor): all the tools that the order rules permit after these steps.
+ *   Rules: protect and restrict are only the last step, unlock is only the first step, to_markdown is only the last step.
+ * list_rings(): Ring[]                        the saved rings. At the first start Rust saves the presets, and the user can change them.
+ * save_ring({ ring: Ring }): Ring             a new ring has id "". Rust rejects a password option, an unknown tool or option, and an order that next_tools does not permit.
+ * delete_ring({ id: string }): void
  *
  * Windows: "main" loads index.html. "mini" loads mini.html (360 x 440 px, no title bar, always on top).
  * Rust opens and destroys "mini" when the user clicks the icon in the menu bar. It does not close when it loses the focus.
@@ -91,11 +121,17 @@ export type ErrorCode =
  * merge Q (2 or more files; PDF files and images together are permitted)
  * split Q: mode(each,ranges) pages | remove: pages* | extract: pages* | organize: pages*   (these 3: exactly 1 file)
  * rotate: angle(90,180,270) pages | compress Q: level(medium,low,high) | repair Q
- * protect: new_password* (not for locked files) | unlock (only for locked files)
+ * protect: new_password* (not for locked files) | unlock (locked files, and files with restrictions: then `password` is the owner password)
  * image_to_pdf Q: size(fit,a4) margin(none,small,large) | pdf_to_image Q: mode(pages,images) dpi(150,300)
  * to_markdown Q (PDF files and documents). It uses Microsoft markitdown. Error "missing_program": the installation does not include it.
+ * Version 0.2 (family "security"):
+ * clean Q (PDF files and images): removes the metadata (author, dates, program, XMP, hidden data; in photos the location and the camera).
+ * restrict: print(no,yes) copy(no,yes) edit(no,yes) owner_password* (not for locked files or files with restrictions). The file opens without a password. unlock with the owner password removes the restrictions.
+ * Presets (names in the language of the system at the first start): "Listo para mandar" merge + compress,
+ * "Fotos a PDF liviano" image_to_pdf + compress, "Compartir sin rastros" clean + compress, "Confidencial" clean + protect.
  *
- * The command line uses the same table: `ringus merge a.pdf b.pdf`.
+ * The command line uses the same table: `ringus merge a.pdf b.pdf`, a chain `ringus merge a.pdf b.pdf + compress --level high + clean`,
+ * a ring `ringus ring "Listo para mandar" a.pdf b.pdf`, and `ringus rings`.
  */
 export type Command =
   | "list_tools"
@@ -106,4 +142,8 @@ export type Command =
   | "preview"
   | "open_main"
   | "set_busy"
-  | "take_handoff";
+  | "take_handoff"
+  | "next_tools"
+  | "list_rings"
+  | "save_ring"
+  | "delete_ring";

@@ -9,11 +9,15 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Handoff {
     pub tool: Option<String>,
+    /// The ID of a ring. Then `tool` is None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<String>,
     pub paths: Vec<String>,
 }
 
 impl Handoff {
     /// The main window did not take `waiting`. The result has all the files, so no files are lost.
+    /// A later tool or ring replaces the earlier one.
     pub fn join(waiting: Option<Self>, mut new: Self) -> Self {
         let Some(mut waiting) = waiting.filter(|waiting| !waiting.paths.is_empty()) else {
             return new;
@@ -21,8 +25,8 @@ impl Handoff {
         if new.paths.is_empty() {
             return waiting;
         }
-        if waiting.tool != new.tool {
-            waiting.tool = None; // the user selects it
+        if new.tool.is_some() || new.ring.is_some() {
+            (waiting.tool, waiting.ring) = (new.tool, new.ring);
         }
         waiting.paths.append(&mut new.paths);
         waiting
@@ -33,6 +37,7 @@ impl Handoff {
 fn two_handoffs_keep_all_the_files() {
     let new = |tool: Option<&str>, paths: &[&str]| Handoff {
         tool: tool.map(str::to_owned),
+        ring: None,
         paths: paths.iter().map(|path| path.to_string()).collect(),
     };
     let first = new(Some("merge"), &["a"]);
@@ -43,8 +48,23 @@ fn two_handoffs_keep_all_the_files() {
         new(Some("merge"), &["a", "b"])
     );
     assert_eq!(
-        Handoff::join(Some(first), new(Some("split"), &["b"])),
-        new(None, &["a", "b"])
+        Handoff::join(Some(first.clone()), new(Some("split"), &["b"])),
+        new(Some("split"), &["a", "b"])
+    );
+    assert_eq!(
+        Handoff::join(Some(first.clone()), new(None, &["b"])),
+        new(Some("merge"), &["a", "b"])
+    );
+    let ring = Handoff {
+        ring: Some("1".into()),
+        ..new(None, &["b"])
+    };
+    assert_eq!(
+        Handoff::join(Some(first), ring),
+        Handoff {
+            ring: Some("1".into()),
+            ..new(None, &["a", "b"])
+        }
     );
 }
 

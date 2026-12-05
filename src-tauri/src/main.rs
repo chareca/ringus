@@ -9,7 +9,7 @@ use std::{
 use ringus::{
     cli,
     jobs::Jobs,
-    tools::{self, ErrorCode, Inspection, Job, Progress, TOOLS, Tool},
+    tools::{self, ErrorCode, Inspection, Job, Progress, Ring, TOOLS, Tool},
     windows::{Handoff, Windows},
     worker,
 };
@@ -68,7 +68,11 @@ fn main() -> ExitCode {
             preview,
             open_main,
             set_busy,
-            take_handoff
+            take_handoff,
+            next_tools,
+            list_rings,
+            save_ring,
+            delete_ring
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -331,6 +335,12 @@ async fn open_main(app: AppHandle, handoff: Handoff) -> Result<(), ErrorCode> {
     {
         return Err(ErrorCode::InvalidOption);
     }
+    if let Some(ring) = handoff.ring.clone() {
+        let rings = blocking(app.clone(), |jobs| jobs.list_rings()).await?;
+        if handoff.tool.is_some() || !rings.iter().any(|saved| saved.id == ring) {
+            return Err(ErrorCode::InvalidOption);
+        }
+    }
     {
         let waiting = app.state::<Waiting>();
         let mut waiting = waiting.lock().unwrap();
@@ -353,4 +363,28 @@ async fn set_busy(window: WebviewWindow, busy: bool, failed: bool) -> Result<(),
 #[tauri::command]
 fn take_handoff(waiting: State<Waiting>) -> Option<Handoff> {
     waiting.lock().unwrap().take()
+}
+
+#[tauri::command]
+async fn next_tools(
+    app: AppHandle,
+    paths: Vec<String>,
+    steps: Vec<String>,
+) -> Result<Vec<&'static str>, ErrorCode> {
+    blocking(app, |jobs| jobs.next_tools(paths, steps)).await
+}
+
+#[tauri::command]
+async fn list_rings(app: AppHandle) -> Result<Vec<Ring>, ErrorCode> {
+    blocking(app, |jobs| jobs.list_rings()).await
+}
+
+#[tauri::command]
+async fn save_ring(app: AppHandle, ring: Ring) -> Result<Ring, ErrorCode> {
+    blocking(app, |jobs| jobs.save_ring(ring)).await
+}
+
+#[tauri::command]
+async fn delete_ring(app: AppHandle, id: String) -> Result<(), ErrorCode> {
+    blocking(app, move |jobs| jobs.delete_ring(&id)).await
 }

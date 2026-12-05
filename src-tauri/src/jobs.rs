@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 
 use crate::tools::{self, ErrorCode, Failure, FileInfo, Inspection, Job, Kind, Progress};
 
+const ID: &str = "io.github.chareca.ringus";
+
 const CRASH: &str = "the worker stopped";
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 
@@ -61,6 +63,10 @@ pub struct Jobs {
     exe: PathBuf,
     /// The tests use a different folder.
     pub log_dir: PathBuf,
+    /// The folder of the rings.
+    pub config_dir: PathBuf,
+    /// One change of the rings at a time.
+    pub(crate) rings: Mutex<()>,
     /// The time without progress before the app stops a worker.
     pub max_silence: Duration,
     stopped: AtomicBool,
@@ -82,6 +88,8 @@ impl Jobs {
         Self {
             exe,
             log_dir: log_dir(),
+            config_dir: config_dir(),
+            rings: Mutex::default(),
             max_silence: Duration::from_secs(300),
             stopped: AtomicBool::new(false),
             running: Mutex::default(),
@@ -90,15 +98,47 @@ impl Jobs {
     }
 
     pub fn inspect(&self, paths: Vec<String>) -> Result<Inspection, ErrorCode> {
+        let files = self.files(paths)?;
+        // Without the rings, the tools still work.
+        let rings = self.list_rings().unwrap_or_default().into_iter();
+        let rings = rings.filter(|ring| tools::ring_fits(&files, ring));
+        Ok(Inspection {
+            tools: tools::fitting(&files),
+            rings: rings.map(|ring| ring.id).collect(),
+            files,
+        })
+    }
+
+    /// The tools that can follow these steps for these files.
+    pub fn next_tools(
+        &self,
+        paths: Vec<String>,
+        steps: Vec<String>,
+    ) -> Result<Vec<&'static str>, ErrorCode> {
+        // Without paths, the worker does not start.
+        let files = if paths.is_empty() {
+            Vec::new()
+        } else {
+            self.files(paths)?
+        };
+        tools::next_tools(&files, &steps).ok_or(ErrorCode::InvalidOption)
+    }
+
+    fn files(&self, paths: Vec<String>) -> Result<Vec<FileInfo>, ErrorCode> {
         if paths.len() > tools::MAX_FILES {
             return Err(ErrorCode::UnsupportedFile);
         }
         let mut files: Vec<_> = paths
             .into_iter()
-            .map(|path| FileInfo {
-                kind: tools::kind(Path::new(&path)),
-                path,
-                locked: false,
+            .map(|path| {
+                let kind = tools::kind(Path::new(&path));
+                FileInfo {
+                    other_image: kind == Kind::Image && !tools::cleanable(Path::new(&path)),
+                    kind,
+                    path,
+                    locked: false,
+                    restricted: false,
+                }
             })
             .collect();
         let mut pdfs: Vec<_> = files
@@ -108,17 +148,14 @@ impl Jobs {
         if !pdfs.is_empty() {
             let paths = pdfs.iter().map(|file| file.path.clone()).collect();
             // After an error the files are not "locked". run() then gives the exact error.
-            let locked: Vec<bool> = self
+            let states: Vec<(bool, bool)> = self
                 .ask("inspect", Request::Locked { paths })
                 .unwrap_or_default();
-            for (file, locked) in pdfs.iter_mut().zip(locked) {
-                file.locked = locked;
+            for (file, (locked, restricted)) in pdfs.iter_mut().zip(states) {
+                (file.locked, file.restricted) = (locked, restricted);
             }
         }
-        Ok(Inspection {
-            tools: tools::fitting(&files),
-            files,
-        })
+        Ok(files)
     }
 
     pub fn page_count(&self, path: String, password: Option<String>) -> Result<usize, ErrorCode> {
@@ -172,7 +209,15 @@ impl Jobs {
 
     pub fn run(&self, job: Job, progress: impl Fn(Progress)) -> Result<Vec<PathBuf>, ErrorCode> {
         let start = Instant::now();
-        let tool = tools::find(&job.tool).map(|tool| tool.id);
+        // Only the IDs of the table go to the log.
+        let known = |tool: &str| tools::find(tool).map_or("unknown", |tool| tool.id);
+        let tools = job
+            .tools()
+            .into_iter()
+            .map(known)
+            .collect::<Vec<_>>()
+            .join("+");
+        let tool = Some(tools.as_str());
         let id = job.id.clone();
         let (sender, replies) = channel();
         {
@@ -182,13 +227,13 @@ impl Jobs {
             }
             if running.contains_key(&id) {
                 let failure = Failure::new(ErrorCode::InvalidOption, "the job ID is in use");
-                self.log(tool, Some(&failure), start.elapsed());
+                self.log("job", tool, Some(&failure), start.elapsed());
                 return Err(failure.code);
             }
             running.insert(id.clone(), sender.clone());
         }
         let result = self.run_files(job, sender, replies, progress);
-        self.log(tool, result.as_ref().err(), start.elapsed());
+        self.log("job", tool, result.as_ref().err(), start.elapsed());
         self.running.lock().unwrap().remove(&id);
         result.map_err(|failure| failure.code)
     }
@@ -203,7 +248,7 @@ impl Jobs {
         job.validate()
             .map_err(|code| Failure::new(code, "input check"))?;
         #[cfg(unix)]
-        let inputs = job.inputs.clone();
+        let originals = job.inputs.clone();
         let target = match &job.output_dir {
             Some(folder) => PathBuf::from(folder),
             None => Path::new(&job.inputs[0])
@@ -223,17 +268,60 @@ impl Jobs {
         builder.create(&folder)?;
         let folder = TempDir(folder);
 
-        let request = Request::Run {
-            job,
-            folder: folder.0.clone(),
-        };
-        let names: Vec<String> = self.call(request, sender, replies, progress)?;
+        // The worker writes the files "0", "1"... into the folder, and deletes the folder if the app stops.
+        // Each file then goes into a folder of its own, with its name, for the next step.
+        let steps = job.steps();
+        let total = steps.len();
+        let (mut inputs, mut names) = (Vec::new(), Vec::<String>::new());
+        for (number, mut step) in steps.into_iter().enumerate() {
+            let place = &folder.0;
+            let in_step = |failure: Failure| match total {
+                1 => failure,
+                _ => Failure::new(
+                    failure.code,
+                    format!("step {}: {}", number + 1, failure.cause),
+                ),
+            };
+            if number > 0 {
+                step.inputs = inputs;
+                step.validate()
+                    .map_err(|code| in_step(Failure::new(code, "input check")))?;
+            }
+            let progress = |part: Progress| {
+                progress(match total {
+                    1 => part,
+                    _ => Progress {
+                        done: number * 1000 + part.done * 1000 / part.total.max(1),
+                        total: total * 1000,
+                    },
+                })
+            };
+            let request = Request::Run {
+                job: step,
+                folder: place.clone(),
+            };
+            names = self
+                .call(request, sender.clone(), &replies, progress)
+                .map_err(in_step)?;
+            inputs = Vec::new();
+            for (index, name) in names.iter().enumerate() {
+                let named = place.join(format!("{number}-{index}"));
+                fs::create_dir(&named)?;
+                let file = named.join(name);
+                fs::rename(place.join(index.to_string()), &file)?;
+                inputs.push(
+                    file.into_os_string()
+                        .into_string()
+                        .map_err(|_| ErrorCode::CannotWrite)?,
+                );
+            }
+        }
         let mut files = Vec::new();
-        for (index, name) in names.iter().enumerate() {
-            let file = folder.0.join(index.to_string());
+        for (file, name) in inputs.iter().zip(&names) {
+            let file = Path::new(file);
             #[cfg(unix)]
-            restrict(&file, &inputs);
-            match place(&file, &target, name) {
+            restrict(file, &originals);
+            match place(file, &target, name) {
                 Ok(file) => files.push(file),
                 Err(error) => {
                     for file in files {
@@ -249,14 +337,14 @@ impl Jobs {
     fn ask<T: DeserializeOwned>(&self, tool: &str, request: Request) -> Result<T, ErrorCode> {
         let start = Instant::now();
         let (sender, replies) = channel();
-        self.call(request, sender, replies, |_| {})
+        self.call(request, sender, &replies, |_| {})
             .map_err(|failure: Failure| {
                 // The window then asks for the password, so this is not an error.
                 if !matches!(
                     failure.code,
                     ErrorCode::PasswordRequired | ErrorCode::WrongPassword
                 ) {
-                    self.log(Some(tool), Some(&failure), start.elapsed());
+                    self.log("job", Some(tool), Some(&failure), start.elapsed());
                 }
                 failure.code
             })
@@ -266,7 +354,7 @@ impl Jobs {
         &self,
         request: Request,
         sender: Sender<Reply>,
-        replies: Receiver<Reply>,
+        replies: &Receiver<Reply>,
         progress: impl Fn(Progress),
     ) -> Result<T, Failure> {
         let mut command = Command::new(&self.exe);
@@ -290,8 +378,13 @@ impl Jobs {
         let stdout = worker.stdout.take().unwrap();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(reply) = serde_json::from_str(&line) {
+                if let Ok(reply) = serde_json::from_str::<Reply>(&line) {
+                    // The next step of a chain uses the same channel, so nothing comes after the result.
+                    let last = matches!(reply, Reply::Done(_) | Reply::Error(_));
                     let _ = sender.send(reply);
+                    if last {
+                        return;
+                    }
                 }
             }
             // The worker stopped without a result: the file made MuPDF crash.
@@ -337,7 +430,13 @@ impl Jobs {
     }
 
     /// One JSON line for each job, without names, content and passwords.
-    fn log(&self, tool: Option<&str>, error: Option<&Failure>, duration: Duration) {
+    pub(crate) fn log(
+        &self,
+        event: &str,
+        tool: Option<&str>,
+        error: Option<&Failure>,
+        duration: Duration,
+    ) {
         let file = self.log_dir.join("jobs.log");
         if fs::metadata(&file).is_ok_and(|log| log.len() > MAX_LOG_BYTES) {
             let _ = fs::rename(&file, self.log_dir.join("jobs.old.log"));
@@ -345,7 +444,7 @@ impl Jobs {
         let line = json!({
             "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
             "level": if error.is_some() { "error" } else { "info" },
-            "event": "job",
+            "event": event,
             "tool": tool,
             "result": if error.is_some() { "error" } else { "ok" },
             "reason": error.map(|error| error.code),
@@ -377,12 +476,27 @@ fn restrict(file: &Path, inputs: &[String]) {
     }
 }
 
+/// A folder of the user, from an environment variable or from the home folder.
+fn variable(name: &str, default: &str) -> PathBuf {
+    let home = env::home_dir().unwrap_or_default();
+    env::var_os(name).map_or(home.join(default), PathBuf::from)
+}
+
+/// The configuration folder that Tauri also uses (app_config_dir).
+fn config_dir() -> PathBuf {
+    let home = env::home_dir().unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support").join(ID)
+    } else if cfg!(windows) {
+        variable("APPDATA", "AppData/Roaming").join(ID)
+    } else {
+        variable("XDG_CONFIG_HOME", ".config").join(ID)
+    }
+}
+
 /// The folder that Tauri also uses. The command line does not start Tauri.
 fn log_dir() -> PathBuf {
     let home = env::home_dir().unwrap_or_default();
-    let variable =
-        |name, default: &str| env::var_os(name).map_or(home.join(default), PathBuf::from);
-    const ID: &str = "io.github.chareca.ringus";
     if cfg!(target_os = "macos") {
         home.join("Library/Logs").join(ID)
     } else if cfg!(windows) {
