@@ -429,6 +429,16 @@ impl Jobs {
         result
     }
 
+    /// A debug line with values that are not personal, for example coordinates.
+    pub fn log_details(&self, event: &str, details: Value) {
+        self.write_log(json!({
+            "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+            "level": "debug",
+            "event": event,
+            "details": details,
+        }));
+    }
+
     /// One JSON line for each job, without names, content and passwords.
     pub(crate) fn log(
         &self,
@@ -437,10 +447,6 @@ impl Jobs {
         error: Option<&Failure>,
         duration: Duration,
     ) {
-        let file = self.log_dir.join("jobs.log");
-        if fs::metadata(&file).is_ok_and(|log| log.len() > MAX_LOG_BYTES) {
-            let _ = fs::rename(&file, self.log_dir.join("jobs.old.log"));
-        }
         let line = json!({
             "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
             "level": if error.is_some() { "error" } else { "info" },
@@ -451,6 +457,14 @@ impl Jobs {
             "cause": error.map(|error| &error.cause),
             "duration_ms": duration.as_millis() as u64,
         });
+        self.write_log(line);
+    }
+
+    fn write_log(&self, line: Value) {
+        let file = self.log_dir.join("jobs.log");
+        if fs::metadata(&file).is_ok_and(|log| log.len() > MAX_LOG_BYTES) {
+            let _ = fs::rename(&file, self.log_dir.join("jobs.old.log"));
+        }
         let _ = fs::create_dir_all(&self.log_dir);
         if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(file) {
             let _ = log.write_all(format!("{line}\n").as_bytes());

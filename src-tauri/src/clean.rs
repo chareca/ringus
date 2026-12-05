@@ -5,7 +5,10 @@ use mupdf::{
     pdf::{PdfDocument, PdfObject},
 };
 
-use crate::worker::Result;
+use crate::{
+    tools::{ErrorCode, Failure},
+    worker::Result,
+};
 
 /// The keys of hidden data in each object: XMP, the data of other programs, dates and thumbnails.
 const HIDDEN: [&str; 5] = [
@@ -16,7 +19,8 @@ const HIDDEN: [&str; 5] = [
     "SpiderInfo",
 ];
 /// The comments that have an author (T) in a PDF.
-const MARKUP: [&str; 17] = [
+const MARKUP: [&str; 18] = [
+    "Popup",
     "Text",
     "FreeText",
     "Line",
@@ -61,21 +65,116 @@ pub fn pdf(pdf: &mut PdfDocument, encrypted: bool) -> Result<()> {
         if let Some(kind) = name(&object, "Subtype")?
             && object.get_dict("Rect")?.is_some()
         {
-            object.dict_delete("M")?;
-            object.dict_delete("CreationDate")?;
+            for key in ["M", "CreationDate", "NM", "Subj"] {
+                object.dict_delete(key)?;
+            }
             // In a field (Widget), T is the name of the field, not the author.
             if MARKUP.contains(&kind.as_str()) {
                 object.dict_delete("T")?;
             }
         }
-        if object.is_stream()? && name(&object, "Filter")?.as_deref() == Some("DCTDecode") {
-            let raw = object.read_raw_stream()?;
-            if let Some(clean) = jpeg(&raw).filter(|clean| *clean != raw) {
-                object.write_raw_stream_buffer(&Buffer::from_copied_bytes(&clean)?)?;
-            }
+        // The dates of an attached file. The file itself stays as it is.
+        if let Some(mut params) = object.get_dict("Params")? {
+            params.dict_delete("CreationDate")?;
+            params.dict_delete("ModDate")?;
+        }
+        if object.is_stream()? {
+            image(pdf, &mut object)?;
         }
     }
     Ok(())
+}
+
+/// JPEG and JPEG 2000 images can contain metadata. An image that this code cannot clean stops the job.
+fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
+    let mut filters = Vec::new();
+    match object.get_dict("Filter")? {
+        Some(filter) if filter.is_array()? => {
+            for index in 0..filter.len()? as i32 {
+                filters.extend(filter.get_array(index)?);
+            }
+        }
+        filter => filters.extend(filter),
+    }
+    let Some(last) = filters.pop() else {
+        return Ok(());
+    };
+    let clean: fn(&[u8]) -> Option<Vec<u8>> = match last.as_name()?.as_slice() {
+        b"DCTDecode" => jpeg,
+        b"JPXDecode" => jpx,
+        _ => return Ok(()),
+    };
+    let data = if filters.is_empty() {
+        object.read_raw_stream()?
+    } else {
+        // For a moment the stream has only the other filters. Then MuPDF decodes them, and not the image.
+        let parameters = object.get_dict("DecodeParms")?;
+        let (mut first, mut list) = (pdf.new_array()?, pdf.new_array()?);
+        for (index, filter) in filters.into_iter().enumerate() {
+            first.array_push(filter)?;
+            if let Some(parameters) = &parameters
+                && parameters.is_array()?
+            {
+                let value = parameters.get_array(index as i32)?;
+                list.array_push(value.unwrap_or_else(PdfObject::new_null))?;
+            }
+        }
+        let last_parameters = match &parameters {
+            Some(parameters) if parameters.is_array()? => {
+                parameters.get_array(parameters.len()? as i32 - 1)?
+            }
+            _ => None,
+        };
+        object.dict_put("Filter", first)?;
+        object.dict_put("DecodeParms", list)?;
+        let data = object.read_stream()?;
+        object.dict_put("Filter", last)?;
+        match last_parameters.filter(|value| !value.is_null().unwrap_or(true)) {
+            Some(value) => object.dict_put("DecodeParms", value)?,
+            None => object.dict_delete("DecodeParms")?,
+        }
+        data
+    };
+    let clean =
+        clean(&data).ok_or_else(|| Failure::new(ErrorCode::DamagedFile, "image metadata"))?;
+    object.write_raw_stream_buffer(&Buffer::from_copied_bytes(&clean)?)?;
+    Ok(())
+}
+
+/// JPEG 2000 without the boxes of metadata: XML, UUID, UUID lists, labels and associations.
+/// A codestream without boxes has no metadata box.
+/// ponytail: the comments (COM) of the codestream stay. They usually name the program.
+pub fn jpx(data: &[u8]) -> Option<Vec<u8>> {
+    if data.starts_with(&[0xFF, 0x4F]) {
+        return Some(data.to_vec());
+    }
+    if !data.starts_with(b"\0\0\0\x0CjP  ") {
+        return None;
+    }
+    let mut clean = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let size = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
+        let kind = data.get(at + 4..at + 8)?;
+        let end = match size {
+            0 => data.len(),
+            1 => at.checked_add(
+                usize::try_from(u64::from_be_bytes(
+                    data.get(at + 8..at + 16)?.try_into().ok()?,
+                ))
+                .ok()?,
+            )?,
+            _ => at.checked_add(size)?,
+        };
+        let part = data
+            .get(at..end)
+            .filter(|part| part.len() >= 8 + 8 * usize::from(size == 1))?;
+        if !matches!(kind, b"xml " | b"uuid" | b"uinf" | b"lbl " | b"asoc") {
+            clean.extend(part);
+        }
+        at = end;
+    }
+    Some(clean)
 }
 
 fn name(object: &PdfObject, key: &str) -> Result<Option<String>> {
@@ -266,4 +365,15 @@ fn the_orientation_stays_and_an_incomplete_file_fails() {
     }
     assert_eq!(jpeg(b"\xFF\xD8\xFF\xE1\0\x00"), None);
     assert_eq!(png(b"\x89PNG\r\n\x1A\n\xFF\xFF\xFF\xFFIEND"), None);
+
+    let head = b"\0\0\0\x0CjP  \r\n\x87\n";
+    let large = b"\0\0\0\x01xml \0\0\0\0\0\0\0\x11x";
+    let rest = b"\0\0\0\0jp2c\xFF\x4F";
+    assert_eq!(
+        jpx(&[&head[..], large, rest].concat()).unwrap(),
+        [&head[..], rest].concat()
+    );
+    assert_eq!(jpx(&[&head[..], &large[..15]].concat()), None);
+    assert_eq!(jpx(&[&head[..], b"\0\0\0\x05xml "].concat()), None);
+    assert_eq!(jpx(b"\xFF\x4F\xFF\x51").unwrap(), b"\xFF\x4F\xFF\x51");
 }

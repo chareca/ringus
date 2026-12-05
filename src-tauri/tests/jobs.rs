@@ -14,7 +14,7 @@ use std::{
 use mupdf::{Colorspace, ImageFormat, Pixmap, pdf::PdfDocument};
 use ringus::{
     jobs::{Jobs, Request},
-    tools::{ErrorCode, Job, Kind, Ring, Step},
+    tools::{ErrorCode, Job, Kind, MAX_VALUE, Ring, Step},
 };
 
 const APP: &str = env!("CARGO_BIN_EXE_ringus");
@@ -2014,19 +2014,32 @@ fn tracked(folder: &Path, name: &str) -> String {
             format!("<x:xmpmeta>{text}</x:xmpmeta>").as_bytes(),
         )
     };
-    let objects: [(i32, Vec<u8>); 12] = [
-        (1, b"<</Type/Catalog/Pages 2 0 R/Metadata 6 0 R/PieceInfo<</Secret<</Private(SecretPiece)/LastModified(D:20190101)>>>>/AcroForm<</Fields[12 0 R]>>>>".to_vec()),
+    let jpx = [
+        &b"\0\0\0\x0CjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 "[..],
+        b"\0\0\0\x18xml <x>SecretJpx</x>",
+        b"\0\0\0\x1CuuidSecretUuid0123456789",
+        b"\0\0\0\x0Ejp2c\xFF\x4F\xFF\x51\0\x02",
+    ]
+    .concat();
+    let objects: [(i32, Vec<u8>); 18] = [
+        (1, b"<</Type/Catalog/Pages 2 0 R/Metadata 6 0 R/PieceInfo<</Secret<</Private(SecretPiece)/LastModified(D:20190101)>>>>/AcroForm<</Fields[12 0 R]>>/Names<</EmbeddedFiles<</Names[(a.txt) 16 0 R]>>>>>>".to_vec()),
         (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
-        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/XObject<</Im 8 0 R>>>>/Metadata 7 0 R/Thumb 9 0 R/LastModified(D:20190101SecretPage)/PieceInfo<</A<</Private(SecretPagePiece)>>>>/Annots[10 0 R 12 0 R]>>".to_vec()),
-        (4, stream("", b"q 64 0 0 64 0 100 cm /Im Do Q BT /F 12 Tf 5 50 Td (visible) Tj ET")),
+        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/XObject<</Im 8 0 R/Im2 13 0 R/Im3 14 0 R/Im4 15 0 R>>>>/Metadata 7 0 R/Thumb 9 0 R/LastModified(D:20190101SecretPage)/PieceInfo<</A<</Private(SecretPagePiece)>>>>/Annots[10 0 R 12 0 R 18 0 R]>>".to_vec()),
+        (4, stream("", b"q 64 0 0 64 0 100 cm /Im Do Q q 32 0 0 32 64 100 cm /Im2 Do Q q 32 0 0 32 96 100 cm /Im3 Do Q BT /F 12 Tf 5 50 Td (visible) Tj ET")),
         (5, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec()),
         (6, xmp("SecretDocXmp 2019:01:01")),
         (7, xmp("SecretPageXmp")),
         (8, stream("/Type/XObject/Subtype/Image/Width 64/Height 64/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Metadata 11 0 R", &jpeg)),
         (9, stream("/Width 6/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8", b"Secret")),
-        (10, b"<</Type/Annot/Subtype/Text/Rect[100 100 120 120]/T(SecretAnnotAuthor)/M(D:20190101)/CreationDate(D:20190101)/Contents(a note)>>".to_vec()),
+        (10, b"<</Type/Annot/Subtype/Text/Rect[100 100 120 120]/T(SecretAnnotAuthor)/M(D:20190101)/CreationDate(D:20190101)/NM(SecretNM)/Subj(SecretSubject)/Popup 18 0 R/Contents(a note)>>".to_vec()),
         (11, xmp("SecretImageXmp")),
         (12, b"<</Type/Annot/Subtype/Widget/FT/Tx/T(field)/V(value)/Rect[0 0 50 20]/P 3 0 R>>".to_vec()),
+        (13, stream("/Type/XObject/Subtype/Image/Width 64/Height 64/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter[/DCTDecode]", &jpeg)),
+        (14, stream("/Type/XObject/Subtype/Image/Width 64/Height 64/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter[/FlateDecode/DCTDecode]", &zlib(&jpeg))),
+        (15, stream("/Type/XObject/Subtype/Image/Width 1/Height 1/Filter/JPXDecode", &jpx)),
+        (16, b"<</Type/Filespec/F(a.txt)/UF(a.txt)/Desc(the list)/EF<</F 17 0 R>>>>".to_vec()),
+        (17, stream("/Type/EmbeddedFile/Params<</Size 4/CreationDate(D:20190101SecretFileDate)/ModDate(D:20190101SecretFileDate)>>", b"data")),
+        (18, b"<</Type/Annot/Subtype/Popup/Rect[120 120 180 180]/T(SecretPopupAuthor)/Parent 10 0 R>>".to_vec()),
     ];
     let mut pdf = b"%PDF-1.7\n".to_vec();
     for (number, object) in objects {
@@ -2039,6 +2052,62 @@ fn tracked(folder: &Path, name: &str) -> String {
     let path = folder.join(name);
     fs::write(&path, pdf).unwrap();
     path.to_str().unwrap().into()
+}
+
+/// Zlib data without compression (stored blocks), for a Flate filter.
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut result = vec![0x78, 0x01];
+    let chunks: Vec<_> = data.chunks(65_535).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        result.push(u8::from(index + 1 == chunks.len()));
+        let length = chunk.len() as u16;
+        result.extend(length.to_le_bytes());
+        result.extend((!length).to_le_bytes());
+        result.extend(*chunk);
+    }
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for byte in data {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    result.extend((b << 16 | a).to_be_bytes());
+    result
+}
+
+#[test]
+fn a_jpeg_that_clean_cannot_read_stops_the_job() {
+    let dir = folder("clean fails");
+    let text = fs::read_to_string(pdf(&dir, "x.pdf", &["uno"])).unwrap();
+    let image = "99 0 obj <</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/DCTDecode/Length 13>> stream\nSecret no JPEG\nendstream endobj\n";
+    let text = text
+        .replace(
+            "/Font<</F 5 0 R>>",
+            "/Font<</F 5 0 R>>/XObject<</Im 99 0 R>>",
+        )
+        .replace("trailer", &format!("{image}trailer"));
+    let input = write(&dir, "x.pdf", text);
+    assert_eq!(
+        run(&dir, "clean", &[&input], &[]),
+        Err(ErrorCode::DamagedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(log.contains("image metadata"), "{log}");
+    // A very large photo.
+    let large = dir.join("large.jpg");
+    fs::write(&large, b"\xFF\xD8\xFF\xE0").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(200 << 20 | 1)
+        .unwrap();
+    let large = large.to_str().unwrap().to_owned();
+    assert_eq!(
+        run(&dir, "clean", &[&large], &[]),
+        Err(ErrorCode::FileTooLarge)
+    );
+    fs::remove_file(&large).unwrap();
+    assert!(is_clean(&dir));
 }
 
 #[test]
@@ -2055,6 +2124,20 @@ fn clean_removes_the_metadata_of_a_pdf() {
     assert_eq!(texts(&file), texts(&input));
     assert_eq!(picture(&file, 0), picture(&input, 0));
     assert!(found.contains("a note") && found.contains("(field)"));
+    // The attachment and its description stay. The JPEG 2000 image keeps its pixels.
+    assert!(found.contains("the list") && found.contains("data"));
+    let pdf = PdfDocument::open(&file).unwrap();
+    let page = pdf.find_page(0).unwrap();
+    let images = page.get_dict("Resources").unwrap().unwrap();
+    let jpx = images.get_dict("XObject").unwrap().unwrap();
+    let jpx = jpx
+        .get_dict("Im4")
+        .unwrap()
+        .unwrap()
+        .read_raw_stream()
+        .unwrap();
+    assert!(jpx.starts_with(b"\0\0\0\x0CjP  ") && jpx.ends_with(b"jp2c\xFF\x4F\xFF\x51\0\x02"));
+    assert_eq!(has_secrets(&jpx), None);
 
     // A protected file keeps its password.
     let locked = run(&dir, "protect", &[&input], &[("new_password", "1")])
@@ -2392,9 +2475,10 @@ fn rings_are_saved_and_examined() {
             "clean+protect"
         ]
     );
+    // list_rings does not write. The presets keep their IDs until the first change.
     let file = dir.join("config/rings.json");
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(saved["version"], 1);
+    assert!(!file.exists());
+    assert_eq!(jobs.list_rings().unwrap(), presets);
 
     let new = jobs
         .save_ring(ring(
@@ -2406,6 +2490,8 @@ fn rings_are_saved_and_examined() {
         ))
         .unwrap();
     assert!(new.id.len() >= 16 && new.name == "Mine");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["version"], 1);
     let mut changed = new.clone();
     changed.name = "Other".into();
     assert_eq!(jobs.save_ring(changed.clone()).unwrap(), changed);
@@ -2513,18 +2599,62 @@ fn rings_are_saved_and_examined() {
     assert_eq!(jobs.list_rings().unwrap().len(), 4);
     jobs.delete_ring("unknown").unwrap();
 
-    // A damaged file does not stop the app. Its content stays in a second file.
+    // A damaged file does not stop the app. The first change keeps it in a new file, and no backup is lost.
     fs::write(&file, "{").unwrap();
     assert_eq!(jobs.list_rings().unwrap().len(), 4);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    jobs.delete_ring("unknown").unwrap();
+    fs::write(&file, "[").unwrap();
+    jobs.save_ring(ring("Again", &[("compress", &[])])).unwrap();
+    let read = |name: &str| fs::read_to_string(dir.join("config").join(name)).unwrap();
     assert_eq!(
-        fs::read_to_string(dir.join("config/rings.damaged.json")).unwrap(),
-        "{"
+        (read("rings.damaged.json"), read("rings.damaged-2.json")),
+        ("{".into(), "[".into())
     );
     let names: Vec<_> = fs::read_dir(dir.join("config"))
         .unwrap()
         .map(|file| file.unwrap().file_name())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?}");
+
+    // The rings of a newer version of the app stay as they are.
+    let newer = r#"{"version":2,"rings":[],"other":1}"#;
+    fs::write(&file, newer).unwrap();
+    assert_eq!(jobs.list_rings(), Err(ErrorCode::UnsupportedFile));
+    assert!(jobs.save_ring(ring("New", &[("compress", &[])])).is_err());
+    assert!(jobs.delete_ring("x").is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+    assert!(jobs.inspect(vec![a.clone()]).unwrap().rings.is_empty());
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(log.contains("newer version"), "{log}");
+
+    // The size of the file and of each value has a limit.
+    fs::remove_file(&file).unwrap();
+    let long = "1,".repeat(MAX_VALUE / 2 + 1);
+    let long = &long[..long.len() - 1];
+    assert!(
+        jobs.save_ring(ring("Long", &[("rotate", &[("pages", long)])]))
+            .is_err()
+    );
+    let pages = "1,".repeat(MAX_VALUE / 2 - 1) + "1";
+    let options = [("pages", pages.as_str())];
+    let steps = vec![("rotate", &options[..]); 10];
+    let mut result = Ok(());
+    for number in 0..100 {
+        result = jobs
+            .save_ring(ring(&format!("Ring {number}"), &steps))
+            .map(|_| ());
+        if result.is_err() {
+            break;
+        }
+    }
+    assert_eq!(result, Err(ErrorCode::InvalidOption));
+    assert!(fs::metadata(&file).unwrap().len() <= 1 << 20);
+    let count = jobs.list_rings().unwrap().len();
+    assert!(
+        count > 4 && count < 100,
+        "the size stops it, not the number of rings"
+    );
 }
 
 #[test]
@@ -2583,8 +2713,29 @@ fn chains_and_rings_on_the_command_line() {
         "1234\n",
     );
     assert_eq!(code, 0);
+    let locked = output.trim().to_owned();
+    let mut pdf = PdfDocument::open(&locked).unwrap();
+    assert!(pdf.needs_password().unwrap() && pdf.authenticate("1234").unwrap());
+    // First the password of the input, then the password of each step, in the order of the steps.
+    let (code, output, errors) = ringus(
+        &["unlock", &locked, "+", "protect", "--password-stdin"],
+        "1234\n5678\n",
+    );
+    assert_eq!((code, errors.as_str()), (0, ""));
+    let mut pdf = PdfDocument::open(output.trim()).unwrap();
+    assert!(pdf.needs_password().unwrap() && pdf.authenticate("5678").unwrap());
+    let (code, output, _) = ringus(
+        &["compress", &locked, "+", "clean", "--password-stdin"],
+        "1234\n",
+    );
+    assert_eq!(code, 0);
     let mut pdf = PdfDocument::open(output.trim()).unwrap();
     assert!(pdf.needs_password().unwrap() && pdf.authenticate("1234").unwrap());
+    assert!(
+        ringus(&["--help"], "")
+            .1
+            .contains("the password of the input first")
+    );
     for wrong in [
         &["merge", "a.pdf", "b.pdf", "+"][..],
         &["merge", "a.pdf", "+", "compress", "b.pdf"],
@@ -2595,6 +2746,7 @@ fn chains_and_rings_on_the_command_line() {
     ] {
         assert_eq!(ringus(wrong, "").0, 2, "{wrong:?}");
     }
-    assert_eq!(ringus(&["ring", "No ring", "a.pdf"], "").0, 1);
+    let (code, _, errors) = ringus(&["ring", "No ring", "a.pdf"], "");
+    assert!(code == 1 && errors.contains("ringus rings"), "{errors}");
     assert!(ringus(&["--help"], "").1.contains("ringus ring"));
 }

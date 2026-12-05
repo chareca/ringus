@@ -55,6 +55,8 @@ pub fn main(args: Vec<std::ffi::OsString>, jobs: &Jobs) -> ExitCode {
     };
     if args.json {
         eprintln!("{}", json!({ "error": code }));
+    } else if args.command == "ring" && code == ErrorCode::InvalidOption {
+        eprintln!("Error: there is no ring with this name. Run `ringus rings`.");
     } else {
         eprintln!("Error: {}", message(code));
     }
@@ -207,8 +209,18 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
         output_dir: args.folder.clone(),
         then: (!steps.is_empty()).then_some(steps),
     };
-    // Each step with a password option asks for its own password, in the sequence of the steps.
-    let mut asked = false;
+    // stdin gives the password of the input first, if the first tool is unlock or an input is locked.
+    // Then each step with a password option gets one line, in the sequence of the steps.
+    if args.password_stdin {
+        let locked = || {
+            jobs.inspect(args.files.clone())
+                .map(|found| found.files.iter().any(|file| file.locked))
+        };
+        if job.tool == "unlock" || locked()? {
+            job.password = Some(password(args, "")?);
+        }
+    }
+    let mut asked = job.password.is_some();
     let then = job
         .then
         .iter_mut()
@@ -395,7 +407,7 @@ Usage:
   ringus                                   open the app
   ringus <tool> <files...> [options]       run a tool
   ringus <tool> <files...> + <tool> ...    run a chain: each tool uses the files of the previous tool
-  ringus ring \"<name>\" <files...>        run a saved ring
+  ringus ring \"<name>\" <files...>          run a saved ring
   ringus rings                             show the saved rings
   ringus inspect <files...>                show the tools that fit the files
   ringus tools                             show all the tools
@@ -403,7 +415,9 @@ Usage:
 Options:
   -o <folder>         the folder for the new files (default: the folder of the first file)
   --json              write the result as JSON
-  --password-stdin    read the password from the first line of stdin
+  --password-stdin    read the passwords from stdin, one on each line: the password of the input first
+                      (if the first tool is unlock or a file is locked), then the new password of each
+                      step that has one, in the order of the steps
   -h, --help          show this text
 
 Tools:

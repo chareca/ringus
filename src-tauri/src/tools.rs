@@ -141,9 +141,11 @@ pub struct Progress {
 pub const MAX_FILES: usize = 1000;
 /// The maximum number of steps in a chain.
 pub const MAX_STEPS: usize = 10;
-/// These tools are only the last step of a chain.
 /// The maximum number of characters in the name of a ring.
 pub const MAX_NAME: usize = 60;
+/// The maximum number of bytes in the value of an option of a ring.
+pub const MAX_VALUE: usize = 1000;
+/// These tools are only the last step of a chain.
 const LAST: [&str; 3] = ["protect", "restrict", "to_markdown"];
 const MAX_BYTES: u64 = 2 << 30;
 const MAX_PAGES: usize = 100_000;
@@ -595,7 +597,9 @@ fn check_options(
         }
     };
     let ranges = value(tool.id, options, "mode") == "ranges";
+    let short = |value: &String| !ring || value.len() <= MAX_VALUE;
     if !options.keys().all(known)
+        || !options.values().all(short)
         || !tool.options.iter().all(valid)
         || (ranges && value(tool.id, options, "pages").is_empty())
     {

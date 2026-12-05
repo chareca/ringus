@@ -29,10 +29,10 @@ struct Saved {
 // ponytail: the lock is only for this process. The app and the command line can change the file at the same time,
 // and then the last change stays. Use a file lock if that becomes a problem.
 impl Jobs {
-    /// The saved rings. At the first start, the presets.
+    /// The saved rings. At the first start, the presets. This does not write: the first change saves them.
     pub fn list_rings(&self) -> Result<Vec<Ring>, ErrorCode> {
         let _turn = self.rings.lock().unwrap();
-        self.load()
+        Ok(self.load()?.0)
     }
 
     /// A new ring has the ID "". The result has its ID.
@@ -75,9 +75,31 @@ impl Jobs {
         change: impl FnOnce(&mut Vec<Ring>) -> Result<(), ErrorCode>,
     ) -> Result<(), ErrorCode> {
         let _turn = self.rings.lock().unwrap();
-        let mut rings = self.load()?;
+        let (mut rings, damaged) = self.load()?;
         change(&mut rings)?;
+        if damaged {
+            self.keep_damaged()?;
+        }
         self.store(&rings)
+    }
+
+    /// The damaged file stays for the user, with a name that no earlier file has.
+    fn keep_damaged(&self) -> Result<(), ErrorCode> {
+        let failure = Failure::new(ErrorCode::DamagedFile, "the file of the rings");
+        self.log("ring", Some("load"), Some(&failure), Duration::ZERO);
+        for number in 1..1000 {
+            let name = match number {
+                1 => "rings.damaged.json".to_owned(),
+                _ => format!("rings.damaged-{number}.json"),
+            };
+            // A hard link fails if the name exists, so no earlier file is lost.
+            match fs::hard_link(self.file(), self.config_dir.join(name)) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => break,
+            }
+        }
+        Err(ErrorCode::CannotWrite)
     }
 
     /// The log does not get the names of the rings.
@@ -91,34 +113,39 @@ impl Jobs {
         self.config_dir.join("rings.json")
     }
 
-    fn load(&self) -> Result<Vec<Ring>, ErrorCode> {
+    /// The rings, and true if the file is damaged. A file of a newer version of the app is an error:
+    /// this version must not change it.
+    fn load(&self) -> Result<(Vec<Ring>, bool), ErrorCode> {
         let file = self.file();
         let size = match fs::metadata(&file) {
             Ok(file) => file.len(),
-            Err(error) if error.kind() == ErrorKind::NotFound => return self.presets(),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok((presets(), false)),
             Err(_) => return Err(ErrorCode::CannotWrite),
         };
-        let saved = (size <= MAX_FILE_BYTES)
+        let data = (size <= MAX_FILE_BYTES)
             .then(|| fs::read(&file).ok())
             .flatten()
-            .and_then(|data| serde_json::from_slice::<Saved>(&data).ok())
-            .filter(|saved| saved.version == VERSION);
-        let Some(saved) = saved else {
-            // A damaged file, or a file of a newer version of the app. It stays for the user, and the presets come back.
-            let failure = Failure::new(ErrorCode::DamagedFile, "the file of the rings");
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+        let version = data.as_ref().and_then(|data| data["version"].as_u64());
+        if version.is_some_and(|version| version > VERSION.into()) {
+            let failure = Failure::new(ErrorCode::UnsupportedFile, "rings of a newer version");
             self.log("ring", Some("load"), Some(&failure), Duration::ZERO);
-            fs::rename(&file, self.config_dir.join("rings.damaged.json"))
-                .map_err(|_| ErrorCode::CannotWrite)?;
-            return self.presets();
+            return Err(failure.code);
+        }
+        let saved = data.and_then(|data| serde_json::from_value::<Saved>(data).ok());
+        let Some(saved) = saved.filter(|saved| saved.version == VERSION) else {
+            return Ok((presets(), true));
         };
         // A person can change the file. A ring that is not valid does not go to the app.
         let valid = |ring: &Ring| valid_id(&ring.id) && ring.check().is_ok();
         let rings = saved.rings.into_iter().filter(valid);
-        Ok(rings.take(MAX_RINGS).collect())
+        Ok((rings.take(MAX_RINGS).collect(), false))
     }
+}
 
-    /// Saves the presets, with names in the language of the system.
-    fn presets(&self) -> Result<Vec<Ring>, ErrorCode> {
+/// The presets, with names in the language of the system. Their IDs do not change until the first change.
+fn presets() -> Vec<Ring> {
+    {
         let spanish = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("es"));
         let names = if spanish {
             [
@@ -141,22 +168,23 @@ impl Jobs {
             ["clean", "compress"],
             ["clean", "protect"],
         ];
-        let mut rings = Vec::new();
-        for (name, steps) in names.into_iter().zip(steps) {
-            let steps = steps.map(|tool| Step {
-                tool: tool.into(),
-                options: HashMap::new(),
-            });
-            rings.push(Ring {
-                id: new_id()?,
+        let rings = names.into_iter().zip(steps).enumerate();
+        rings
+            .map(|(number, (name, steps))| Ring {
+                id: format!("preset{}", number + 1),
                 name: name.into(),
-                steps: steps.into(),
-            });
-        }
-        self.store(&rings)?;
-        Ok(rings)
+                steps: steps
+                    .map(|tool| Step {
+                        tool: tool.into(),
+                        options: HashMap::new(),
+                    })
+                    .into(),
+            })
+            .collect()
     }
+}
 
+impl Jobs {
     /// Writes a new file and then replaces the old one. Thus an interruption cannot damage the file.
     fn store(&self, rings: &[Ring]) -> Result<(), ErrorCode> {
         let data = serde_json::to_vec_pretty(&Saved {
@@ -164,6 +192,9 @@ impl Jobs {
             rings: rings.to_vec(),
         })
         .map_err(|_| ErrorCode::Internal)?;
+        if data.len() as u64 > MAX_FILE_BYTES {
+            return Err(ErrorCode::InvalidOption);
+        }
         let new = self
             .config_dir
             .join(format!("rings.{}.new", std::process::id()));

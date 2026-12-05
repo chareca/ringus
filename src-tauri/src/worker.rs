@@ -769,6 +769,10 @@ impl Run<'_> {
 
     /// Only clean accepts images. A new encoding is not necessary: the pixels stay the same.
     fn clean_image(&mut self, input: &str) -> Result<()> {
+        // The worker keeps the image and its copy in memory.
+        if fs::metadata(input)?.len() > 200 << 20 {
+            return Err(ErrorCode::FileTooLarge.into());
+        }
         let data = fs::read(input)?;
         let (clean, extension) = if data.starts_with(b"\xFF\xD8") {
             (clean::jpeg(&data), "jpg")
