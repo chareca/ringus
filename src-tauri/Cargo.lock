@@ -3288,6 +3288,7 @@ dependencies = [
  "mupdf",
  "serde",
  "serde_json",
+ "stringprep",
  "sys-locale",
  "tauri",
  "tauri-build",

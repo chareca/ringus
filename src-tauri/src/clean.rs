@@ -10,14 +10,6 @@ use crate::{
     worker::Result,
 };
 
-/// The keys of hidden data in each object: XMP, the data of other programs, dates and thumbnails.
-const HIDDEN: [&str; 5] = [
-    "Metadata",
-    "PieceInfo",
-    "LastModified",
-    "Thumb",
-    "SpiderInfo",
-];
 /// The comments that have an author (T) in a PDF.
 const MARKUP: [&str; 18] = [
     "Popup",
@@ -59,26 +51,45 @@ pub fn pdf(pdf: &mut PdfDocument, encrypted: bool) -> Result<()> {
         if !matches!(object.resolve(), Ok(Some(_))) || !object.is_dict()? {
             continue;
         }
-        for key in HIDDEN {
-            object.dict_delete(key)?;
+        // These keys are metadata only in these objects. In a dictionary of resources, they are names of fonts,
+        // images...
+        let (kind, subtype) = (name(&object, "Type")?, name(&object, "Subtype")?);
+        let (kind, subtype) = (kind.as_deref(), subtype.as_deref());
+        if matches!(kind, Some("Catalog" | "Page")) || subtype == Some("Form") {
+            object.dict_delete("PieceInfo")?;
+            object.dict_delete("LastModified")?;
         }
-        if let Some(kind) = name(&object, "Subtype")?
-            && object.get_dict("Rect")?.is_some()
+        match kind {
+            Some("Page") => object.dict_delete("Thumb")?,
+            Some("Catalog") => object.dict_delete("SpiderInfo")?,
+            _ => {}
+        }
+        if let Some(metadata) = object.get_dict("Metadata")?
+            && metadata.is_stream()?
+            && (name(&metadata, "Type")?.as_deref() == Some("Metadata")
+                || name(&metadata, "Subtype")?.as_deref() == Some("XML"))
+        {
+            object.dict_delete("Metadata")?;
+        }
+        if let Some(kind) = subtype
+            && object
+                .get_dict("Rect")?
+                .is_some_and(|rect| rect.is_array().unwrap_or(false))
         {
             for key in ["M", "CreationDate", "NM", "Subj"] {
                 object.dict_delete(key)?;
             }
             // In a field (Widget), T is the name of the field, not the author.
-            if MARKUP.contains(&kind.as_str()) {
+            if MARKUP.contains(&kind) {
                 object.dict_delete("T")?;
             }
         }
-        // The dates of an attached file. The file itself stays as it is.
-        if let Some(mut params) = object.get_dict("Params")? {
-            params.dict_delete("CreationDate")?;
-            params.dict_delete("ModDate")?;
-        }
         if object.is_stream()? {
+            // The dates of an attached file. The file itself stays as it is.
+            if let Some(mut params) = object.get_dict("Params")? {
+                params.dict_delete("CreationDate")?;
+                params.dict_delete("ModDate")?;
+            }
             image(pdf, &mut object)?;
         }
     }
@@ -97,12 +108,12 @@ fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
         filter => filters.extend(filter),
     }
     let Some(last) = filters.pop() else {
-        return Ok(());
+        return inline(object);
     };
     let clean: fn(&[u8]) -> Option<Vec<u8>> = match last.as_name()?.as_slice() {
         b"DCTDecode" => jpeg,
         b"JPXDecode" => jpx,
-        _ => return Ok(()),
+        _ => return inline(object),
     };
     let data = if filters.is_empty() {
         object.read_raw_stream()?
@@ -139,6 +150,44 @@ fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
         clean(&data).ok_or_else(|| Failure::new(ErrorCode::DamagedFile, "image metadata"))?;
     object.write_raw_stream_buffer(&Buffer::from_copied_bytes(&clean)?)?;
     Ok(())
+}
+
+/// A content stream can contain an image (BI ... ID ... EI). A JPEG or JPEG 2000 inline image can contain
+/// metadata, and its removal must change the content stream. This is rare, so the job stops.
+/// ponytail: the search does not parse the content, so binary data that looks like an inline image also stops the job.
+fn inline(object: &PdfObject) -> Result<()> {
+    let (kind, subtype) = (name(object, "Type")?, name(object, "Subtype")?);
+    if matches!(kind.as_deref(), Some("EmbeddedFile" | "Metadata"))
+        || subtype.as_deref() == Some("Image")
+    {
+        return Ok(());
+    }
+    if jpeg_inline(&object.read_stream()?) {
+        return Err(Failure::new(ErrorCode::DamagedFile, "image metadata"));
+    }
+    Ok(())
+}
+
+fn jpeg_inline(content: &[u8]) -> bool {
+    let space = |byte: Option<&u8>| byte.is_none_or(|byte| b"\0\t\n\x0c\r ".contains(byte));
+    let token = |at: usize, word: &[u8]| {
+        content[at..].starts_with(word)
+            && (at == 0 || space(content.get(at - 1)) || b"]>)".contains(&content[at - 1]))
+            && (space(content.get(at + 2)) || content.get(at + 2) == Some(&b'/'))
+    };
+    let mut at = 0;
+    while let Some(start) = (at..content.len()).find(|at| token(*at, b"BI")) {
+        let Some(end) = (start + 2..content.len()).find(|at| token(*at, b"ID")) else {
+            return false;
+        };
+        let dict = &content[start..end];
+        let has = |name: &[u8]| dict.windows(name.len()).any(|part| part == name);
+        if has(b"/DCT") || has(b"/JPX") {
+            return true;
+        }
+        at = end + 2;
+    }
+    false
 }
 
 /// JPEG 2000 without the boxes of metadata (XML, UUID, UUID lists, labels and associations)
@@ -200,7 +249,8 @@ fn codestream(data: &[u8]) -> Option<Vec<u8>> {
         .filter(|start| *start == [0xFF, 0x4F])?
         .to_vec();
     let mut at = 2;
-    while at < data.len() {
+    // The main header must end with a tile part. If not, the codestream has no image data.
+    loop {
         if data.get(at..at + 2)? == [0xFF, 0x90] {
             clean.extend(&data[at..]);
             break;
@@ -280,8 +330,13 @@ pub fn jpeg(data: &[u8]) -> Option<Vec<u8>> {
             let start = at;
             loop {
                 at += data.get(at..)?.iter().position(|byte| *byte == 0xFF)?;
-                match *data.get(at + 1)? {
-                    0x00 | 0xD0..=0xD7 => at += 2,
+                // Fill bytes (0xFF) can come before a restart marker.
+                let mut next = at + 1;
+                while data.get(next) == Some(&0xFF) {
+                    next += 1;
+                }
+                match *data.get(next)? {
+                    0x00 | 0xD0..=0xD7 => at = next + 1,
                     _ => break,
                 }
             }
@@ -417,9 +472,17 @@ fn the_orientation_stays_and_an_incomplete_file_fails() {
     assert_eq!(jpx(b"\xFF\x4F\xFF\x64\0\x09"), None);
     assert_eq!(jpx(&[&head[..], &large[..15]].concat()), None);
     assert_eq!(jpx(&[&head[..], b"\0\0\0\x05xml "].concat()), None);
-    assert_eq!(
-        jpx(b"\xFF\x4F\xFF\x51\0\x02").unwrap(),
-        b"\xFF\x4F\xFF\x51\0\x02"
-    );
+    let tile = b"\xFF\x4F\xFF\x51\0\x02\xFF\x90";
+    assert_eq!(jpx(tile).unwrap(), tile);
+    // A codestream that ends before its first tile part has no image data.
+    assert_eq!(jpx(b"\xFF\x4F\xFF\x51\0\x02"), None);
     assert_eq!(jpx(b"\xFF\x4F\xFF\x51"), None);
+    // A restart marker with fill bytes is part of the compressed pixels.
+    let restart = b"\xFF\xD8\xFF\xDA\0\x02\x12\xFF\xFF\xD0\x34\xFF\xD9";
+    assert_eq!(jpeg(restart).unwrap(), restart);
+    assert!(jpeg_inline(b"q BI /W 1 /H 1 /F /DCT ID \xFF\xD8 EI Q"));
+    assert!(jpeg_inline(b"BI/F[/AHx/JPXDecode]ID x EI"));
+    assert!(!jpeg_inline(
+        b"q BI /W 1 /H 1 /CS /G ID \x80 EI Q BT (BIG /DCT text ID) Tj ET"
+    ));
 }

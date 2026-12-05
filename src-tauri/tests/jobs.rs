@@ -1910,7 +1910,7 @@ fn png_photo(folder: &Path, name: &str) -> String {
     ));
     result.extend(chunk(
         b"zTXt",
-        b"Comment\0\0x\x9c\x0bNM.J-\x01\0\x08\x8c\x02\x5e",
+        &[&b"Comment\0\0"[..], &zlib(b"SecretCompressed")].concat(),
     ));
     result.extend(chunk(b"eXIf", &exif(6)));
     result.extend(chunk(b"tIME", b"\x07\xE3\x01\x01\0\0\0"));
@@ -1944,6 +1944,25 @@ fn clean_removes_the_metadata_of_photos() {
     assert!(has_secrets(&fs::read(&png).unwrap()).is_some());
     let files = run(&dir, "clean", &[&jpeg, &png], &[]).unwrap();
     assert!(files[0].ends_with("photo-cleaned.jpg") && files[1].ends_with("picture-cleaned.png"));
+    let cleaned = fs::read(&files[1]).unwrap();
+    for kind in [&b"zTXt"[..], b"tEXt", b"iTXt", b"tIME"] {
+        assert!(!cleaned.windows(4).any(|part| part == kind));
+    }
+    // A PNG with damaged pixel data fails. A viewer could not show the result.
+    let mut damaged = fs::read(&png).unwrap();
+    let data = damaged.windows(4).position(|part| part == b"IDAT").unwrap() + 4;
+    let length = u32::from_be_bytes(damaged[data - 8..data - 4].try_into().unwrap()) as usize;
+    for byte in &mut damaged[data + 2..data + length] {
+        *byte = 0xAA;
+    }
+    let crc_at = data + length;
+    let sum = crc(&damaged[data - 4..crc_at]);
+    damaged[crc_at..crc_at + 4].copy_from_slice(&sum.to_be_bytes());
+    let damaged = write(&dir, "damaged.png", damaged);
+    assert_eq!(
+        run(&dir, "clean", &[&damaged], &[]),
+        Err(ErrorCode::DamagedFile)
+    );
     for (input, output) in [&jpeg, &png].iter().zip(&files) {
         let data = fs::read(output).unwrap();
         assert_eq!(has_secrets(&data), None, "{output}");
@@ -2035,14 +2054,14 @@ fn tracked(folder: &Path, name: &str) -> String {
         &b"\0\0\0\x0CjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 "[..],
         b"\0\0\0\x18xml <x>SecretJpx</x>",
         b"\0\0\0\x1CuuidSecretUuid0123456789",
-        b"\0\0\0\x1Djp2c\xFF\x4F\xFF\x51\0\x02\xFF\x64\0\x0D\0\x01SecretCom",
+        b"\0\0\0\x21jp2c\xFF\x4F\xFF\x51\0\x02\xFF\x64\0\x0D\0\x01SecretCom\xFF\x90\xFF\xD9",
     ]
     .concat();
-    let objects: [(i32, Vec<u8>); 18] = [
+    let objects: [(i32, Vec<u8>); 21] = [
         (1, b"<</Type/Catalog/Pages 2 0 R/Metadata 6 0 R/PieceInfo<</Secret<</Private(SecretPiece)/LastModified(D:20190101)>>>>/AcroForm<</Fields[12 0 R]>>/Names<</EmbeddedFiles<</Names[(a.txt) 16 0 R]>>>>>>".to_vec()),
         (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
-        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/XObject<</Im 8 0 R/Im2 13 0 R/Im3 14 0 R/Im4 15 0 R>>>>/Metadata 7 0 R/Thumb 9 0 R/LastModified(D:20190101SecretPage)/PieceInfo<</A<</Private(SecretPagePiece)>>>>/Annots[10 0 R 12 0 R 18 0 R]>>".to_vec()),
-        (4, stream("", b"q 64 0 0 64 0 100 cm /Im Do Q q 32 0 0 32 64 100 cm /Im2 Do Q q 32 0 0 32 96 100 cm /Im3 Do Q BT /F 12 Tf 5 50 Td (visible) Tj ET")),
+        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources 19 0 R/Metadata 7 0 R/Thumb 9 0 R/LastModified(D:20190101SecretPage)/PieceInfo<</A<</Private(SecretPagePiece)>>>>/Annots[10 0 R 12 0 R 18 0 R]>>".to_vec()),
+        (4, stream("", b"q 64 0 0 64 0 100 cm /Im Do Q q 32 0 0 32 64 100 cm /Im2 Do Q q 32 0 0 32 96 100 cm /Im3 Do Q q 20 0 0 20 150 150 cm /Thumb Do Q BT /F 12 Tf 5 50 Td (visible) Tj ET BT /Metadata 12 Tf 5 20 Td (more) Tj ET q 10 0 0 10 170 20 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x20\xE0 EI Q")),
         (5, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec()),
         (6, xmp("SecretDocXmp 2019:01:01")),
         (7, xmp("SecretPageXmp")),
@@ -2056,6 +2075,9 @@ fn tracked(folder: &Path, name: &str) -> String {
         (15, stream("/Type/XObject/Subtype/Image/Width 1/Height 1/Filter/JPXDecode", &jpx)),
         (16, b"<</Type/Filespec/F(a.txt)/UF(a.txt)/Desc(the list)/EF<</F 17 0 R>>>>".to_vec()),
         (17, stream("/Type/EmbeddedFile/Params<</Size 4/CreationDate(D:20190101SecretFileDate)/ModDate(D:20190101SecretFileDate)>>", b"data")),
+        (19, b"<</Font 21 0 R/XObject 22 0 R>>".to_vec()),
+        (21, b"<</F 5 0 R/Metadata 5 0 R>>".to_vec()),
+        (22, b"<</Im 8 0 R/Im2 13 0 R/Im3 14 0 R/Im4 15 0 R/Thumb 13 0 R>>".to_vec()),
         (18, b"<</Type/Annot/Subtype/Popup/Rect[120 120 180 180]/T(SecretPopupAuthor)/Parent 10 0 R>>".to_vec()),
     ];
     let mut pdf = b"%PDF-1.7\n".to_vec();
@@ -2109,6 +2131,24 @@ fn a_jpeg_that_clean_cannot_read_stops_the_job() {
     );
     let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
     assert!(log.contains("image metadata"), "{log}");
+    // A JPEG inline image in a content stream also stops the job.
+    let jpeg = fs::read(photo(&dir, "inline.jpg", 1)).unwrap();
+    let mut content = b"q 9 0 0 9 0 0 cm BI /W 64 /H 64 /CS /RGB /BPC 8 /F /DCT ID ".to_vec();
+    content.extend(&jpeg);
+    content.extend(b" EI Q");
+    let text = fs::read_to_string(pdf(&dir, "inline.pdf", &["uno"])).unwrap();
+    let text = text.replace("/Contents 11 0 R", "/Contents[11 0 R 98 0 R]");
+    let (head, tail) = text.split_at(text.find("trailer").unwrap());
+    let mut data = head.as_bytes().to_vec();
+    data.extend(format!("98 0 obj <</Length {}>> stream\n", content.len()).bytes());
+    data.extend(&content);
+    data.extend(b"\nendstream endobj\n");
+    data.extend(tail.bytes());
+    let input = write(&dir, "inline.pdf", data);
+    assert_eq!(
+        run(&dir, "clean", &[&input], &[]),
+        Err(ErrorCode::DamagedFile)
+    );
     // A very large photo.
     let large = dir.join("large.jpg");
     fs::write(&large, b"\xFF\xD8\xFF\xE0").unwrap();
@@ -2153,7 +2193,10 @@ fn clean_removes_the_metadata_of_a_pdf() {
         .unwrap()
         .read_raw_stream()
         .unwrap();
-    assert!(jpx.starts_with(b"\0\0\0\x0CjP  ") && jpx.ends_with(b"jp2c\xFF\x4F\xFF\x51\0\x02"));
+    assert!(
+        jpx.starts_with(b"\0\0\0\x0CjP  ")
+            && jpx.ends_with(b"\0\0\0\x12jp2c\xFF\x4F\xFF\x51\0\x02\xFF\x90\xFF\xD9")
+    );
     assert_eq!(has_secrets(&jpx), None);
 
     // A protected file keeps its password.
@@ -2314,6 +2357,118 @@ fn chain(tool: &str, inputs: &[&String], then: &[(&str, &[(&str, &str)])]) -> Jo
         then: Some(steps),
         ..job(tool, inputs, &[])
     }
+}
+
+#[test]
+fn a_chain_deletes_each_generation_after_use() {
+    let dir = folder("chain generations");
+    let input = pdf(&dir, "b.pdf", &["dos", "tres"]);
+    let jobs = jobs(&dir);
+    let checked = Cell::new(false);
+    let job = chain("split", &[&input], &[("rotate", &[]), ("compress", &[])]);
+    jobs.run(job, |step| {
+        if step.done < step.total * 2 / 3 {
+            return;
+        }
+        // The third step runs: the files of the first step do not exist.
+        for folder in fs::read_dir(&dir).unwrap().map(|file| file.unwrap().path()) {
+            if folder
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".ringus")
+            {
+                let names: Vec<_> = fs::read_dir(&folder)
+                    .unwrap()
+                    .map(|file| file.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                assert!(
+                    !names.iter().any(|name| name.starts_with("0-")),
+                    "{names:?}"
+                );
+                assert!(names.iter().any(|name| name.starts_with("1-")), "{names:?}");
+                checked.set(true);
+            }
+        }
+    })
+    .unwrap();
+    assert!(checked.get() && is_clean(&dir));
+}
+
+#[test]
+fn rings_fit_as_the_app_runs_them() {
+    let dir = folder("ring fit");
+    let jobs = jobs(&dir);
+    let (a, b) = (pdf(&dir, "a.pdf", &["a"]), pdf(&dir, "b.pdf", &["b", "c"]));
+    let save = |name: &str, steps: &[(&str, &[(&str, &str)])]| {
+        jobs.save_ring(ring(name, steps)).unwrap().id
+    };
+    // Without a step that joins files, the app runs the ring for each file.
+    let organize = save(
+        "Organize",
+        &[("organize", &[("pages", "1")]), ("compress", &[])],
+    );
+    // split with one range gives one file: merge cannot follow. Two ranges give two files.
+    let one = save(
+        "One range",
+        &[
+            ("split", &[("mode", "ranges"), ("pages", "1-2")]),
+            ("merge", &[]),
+        ],
+    );
+    let two = save(
+        "Two ranges",
+        &[
+            ("split", &[("mode", "ranges"), ("pages", "1,2")]),
+            ("merge", &[]),
+        ],
+    );
+    let found = jobs.inspect(vec![a.clone(), b.clone()]).unwrap().rings;
+    assert!(found.contains(&organize));
+    let found = jobs.inspect(vec![b.clone()]).unwrap().rings;
+    assert!(found.contains(&two) && !found.contains(&one), "{found:?}");
+}
+
+#[test]
+fn new_passwords_have_one_form() {
+    use mupdf::pdf::{Encryption, PdfWriteOptions};
+    let dir = folder("password form");
+    let input = pdf(&dir, "x.pdf", &["x"]);
+    let jobs = jobs(&dir);
+    // A decomposed "é" is a different text after the normalization of PDF passwords (SASLprep).
+    for (tool, option) in [("protect", "new_password"), ("restrict", "owner_password")] {
+        for password in ["e\u{301}", "\u{AD}"] {
+            let job = job(tool, &[&input], &[(option, password)]);
+            assert_eq!(
+                jobs.run(job, |_| {}),
+                Err(ErrorCode::InvalidOption),
+                "{tool} {password:?}"
+            );
+        }
+    }
+    let file = run(&dir, "restrict", &[&input], &[("owner_password", "é")])
+        .unwrap()
+        .remove(0);
+    let mut pdf = PdfDocument::open(&file).unwrap();
+    assert!(pdf.authenticate("é").unwrap() && pdf.permissions().is_all());
+    // unlock uses the exact password of a file that another program made.
+    let other = dir.join("other.pdf").to_str().unwrap().to_owned();
+    let mut options = PdfWriteOptions::default();
+    options
+        .set_encryption(Encryption::Aes256)
+        .set_owner_password("e\u{301}")
+        .set_user_password("e\u{301}");
+    PdfDocument::open(&input)
+        .unwrap()
+        .save_with_options(&other, options)
+        .unwrap();
+    let job = Job {
+        password: Some("e\u{301}".into()),
+        ..job("unlock", &[&other], &[])
+    };
+    assert!(jobs.run(job, |_| {}).is_ok());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 5); // x, its result, other, its result and the logs
 }
 
 #[test]
@@ -2722,9 +2877,20 @@ fn rings_are_saved_and_examined() {
     jobs.delete_ring("unknown").unwrap();
     assert_eq!(read("rings.damaged.json"), mixed);
     assert_eq!(jobs.list_rings().unwrap().len(), 1);
-    // A file larger than the limit is damaged.
-    fs::write(&file, vec![b' '; (1 << 20) + 1]).unwrap();
-    assert_eq!(jobs.list_rings().unwrap().len(), 4);
+    // Two rings with one ID: the second one does not go to the app, and the next change keeps a backup.
+    fs::remove_file(dir.join("config/rings.damaged.json")).unwrap();
+    let twice = r#"{"version":1,"rings":[{"id":"a1","name":"One","steps":[{"tool":"merge","options":{}}]},{"id":"a1","name":"Two","steps":[{"tool":"compress","options":{}}]}]}"#;
+    fs::write(&file, twice).unwrap();
+    let rings = jobs.list_rings().unwrap();
+    assert_eq!((rings.len(), rings[0].name.as_str()), (1, "One"));
+    jobs.delete_ring("unknown").unwrap();
+    assert_eq!(read("rings.damaged.json"), twice);
+    // A file larger than the limit can be of a newer version: it is an error, and it stays.
+    let large = vec![b' '; (1 << 20) + 1];
+    fs::write(&file, &large).unwrap();
+    assert_eq!(jobs.list_rings(), Err(ErrorCode::UnsupportedFile));
+    assert!(jobs.delete_ring("x").is_err());
+    assert_eq!(fs::read(&file).unwrap(), large);
 
     // The rings of a newer version of the app stay as they are.
     let newer = r#"{"version":2,"rings":[],"other":1}"#;
@@ -2849,6 +3015,11 @@ fn chains_and_rings_on_the_command_line() {
             .1
             .contains("the password of the input first")
     );
+    // A chain or a ring without passwords does not read stdin.
+    let (code, _, errors) = ringus(&["compress", "a.pdf", "+", "clean", "--password-stdin"], "");
+    assert_eq!((code, errors.as_str()), (0, ""));
+    let (code, _, errors) = ringus(&["ring", &name, "a.pdf", "b.pdf", "--password-stdin"], "");
+    assert_eq!((code, errors.as_str()), (0, ""));
     for wrong in [
         &["merge", "a.pdf", "b.pdf", "+"][..],
         &["merge", "a.pdf", "+", "compress", "b.pdf"],

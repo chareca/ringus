@@ -283,6 +283,8 @@ impl Jobs {
                     format!("step {}: {}", number + 1, failure.cause),
                 ),
             };
+            // The files of the previous step. They are not necessary after this step.
+            let consumed = inputs.clone();
             if number > 0 {
                 step.inputs = inputs;
                 step.validate()
@@ -304,6 +306,11 @@ impl Jobs {
             names = self
                 .call(request, sender.clone(), &replies, progress)
                 .map_err(in_step)?;
+            for file in consumed {
+                if let Some(folder) = Path::new(&file).parent() {
+                    let _ = fs::remove_dir_all(folder);
+                }
+            }
             inputs = Vec::new();
             for (index, name) in names.iter().enumerate() {
                 let named = place.join(format!("{number}-{index}"));

@@ -252,7 +252,8 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
             asked = true;
         }
     }
-    if args.password_stdin && !asked {
+    // A single tool keeps the earlier rule: --password-stdin gives the password of the input.
+    if args.password_stdin && !asked && job.then.is_none() && args.command != "ring" {
         job.password = Some(password(args, "")?);
     }
     let start = |job: Job| {

@@ -794,8 +794,12 @@ impl Run<'_> {
         let clean = clean.ok_or_else(|| Failure::new(ErrorCode::DamagedFile, "image structure"))?;
         let target = self.create(input, None, extension)?;
         fs::write(&target, clean)?;
-        // MuPDF must read the result. If not, the cleaned file is damaged.
-        Image::from_file(&target).map_err(damaged)?;
+        // MuPDF must decode all the pixels of the result. If not, the cleaned file is damaged.
+        let image = Image::from_file(&target).map_err(damaged)?;
+        if image.width() as f32 * image.height() as f32 > MAX_PIXELS {
+            return Err(ErrorCode::FileTooLarge.into());
+        }
+        image.to_pixmap().map_err(damaged)?;
         Ok(())
     }
 

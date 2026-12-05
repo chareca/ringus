@@ -109,7 +109,9 @@ export type ErrorCode =
  * take_handoff(): Handoff | null              the main window calls it at its start and on the event "handoff"
  * next_tools({ paths: string[], steps: string[] }): string[]
  *   The tools that can follow these steps for these files, the most probable first. steps [] gives Inspection.tools.
- *   paths [] (the ring editor): all the tools that the order rules permit after these steps.
+ *   paths [] (the ring editor): the tools that can follow for some type and number of files, with the order rules.
+ *   A rejected promise "invalid_option": the steps themselves cannot follow each other (or do not fit these files).
+ *   An empty list: the steps are valid, but nothing can follow them (for example after protect, or after 10 steps).
  *   Rules: protect and restrict are only the last step, unlock is only the first step, to_markdown is only the last step.
  *   A tool is at most one time in a chain. A step does not undo the previous step: image_to_pdf and pdf_to_image do not follow each other.
  * list_rings(): Ring[]                        the saved rings, or the presets before the first change. The user can change and delete the presets.
@@ -127,10 +129,13 @@ export type ErrorCode =
  * image_to_pdf Q: size(fit,a4) margin(none,small,large) | pdf_to_image Q: mode(pages,images) dpi(150,300)
  * to_markdown Q (PDF files and documents). It uses Microsoft markitdown. Error "missing_program": the installation does not include it.
  * Version 0.2 (family "security"):
- * clean Q (PDF files and images): removes the metadata (author, dates, program, XMP, hidden data; in photos the location and the camera).
+ * clean Q (PDF files, JPEG and PNG; not GIF, TIFF or BMP): removes the metadata (author, dates, program, XMP, hidden data;
+ *   in photos the location and the camera). It is not a tool to redact content. These stay: the content, the attachments
+ *   (without their dates), the color profiles of photos, the orientation of a photo, and comments in the tile parts of
+ *   JPEG 2000 images. A JPEG inline image in a page stops the job (damaged_file).
  * restrict: print(no,yes) copy(no,yes) edit(no,yes) owner_password* (not for locked files or files with restrictions). The file opens without a password. unlock with the owner password removes the restrictions.
  * Presets (names in the language of the system at the first start): "Listo para mandar" merge + compress,
- * "Fotos a PDF liviano" image_to_pdf + compress, "Compartir sin rastros" clean + compress, "Confidencial" clean + protect.
+ * "Fotos a PDF liviano" image_to_pdf + compress (level high), "Compartir sin rastros" clean + compress, "Confidencial" clean + protect.
  *
  * The command line uses the same table: `ringus merge a.pdf b.pdf`, a chain `ringus merge a.pdf b.pdf + compress --level high + clean`,
  * a ring `ringus ring "Listo para mandar" a.pdf b.pdf`, and `ringus rings`.

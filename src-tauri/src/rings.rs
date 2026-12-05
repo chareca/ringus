@@ -132,9 +132,13 @@ impl Jobs {
             Err(_) => return Err(ErrorCode::CannotWrite),
         }
         .map_err(|_| ErrorCode::CannotWrite)?;
-        let data = (data.len() as u64 <= MAX_FILE_BYTES)
-            .then(|| serde_json::from_slice::<serde_json::Value>(&data).ok())
-            .flatten();
+        // A larger file can be of a newer version. This version does not change it.
+        if data.len() as u64 > MAX_FILE_BYTES {
+            let failure = Failure::new(ErrorCode::UnsupportedFile, "rings file too large");
+            self.log("ring", Some("load"), Some(&failure), Duration::ZERO);
+            return Err(failure.code);
+        }
+        let data = serde_json::from_slice::<serde_json::Value>(&data).ok();
         let version = data.as_ref().and_then(|data| data["version"].as_u64());
         if version.is_some_and(|version| version > VERSION.into()) {
             let failure = Failure::new(ErrorCode::UnsupportedFile, "rings of a newer version");
@@ -147,7 +151,9 @@ impl Jobs {
         };
         // A person can change the file. A ring that is not valid does not go to the app,
         // and the next change keeps a backup of the file.
-        let valid = |ring: &Ring| valid_id(&ring.id) && ring.check().is_ok();
+        let mut ids = std::collections::HashSet::new();
+        let valid =
+            |ring: &Ring| valid_id(&ring.id) && ring.check().is_ok() && ids.insert(ring.id.clone());
         let all = saved.rings.len();
         let rings: Vec<_> = saved
             .rings

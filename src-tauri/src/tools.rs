@@ -310,6 +310,12 @@ pub fn check_password(password: Option<&str>) -> Result<(), ErrorCode> {
     }
 }
 
+/// lopdf writes a new password in the form of SASLprep, and MuPDF compares the exact bytes. Thus a new password
+/// must already have this form, and it must not become empty.
+fn normal_password(password: &str) -> bool {
+    stringprep::saslprep(password).is_ok_and(|normal| !normal.is_empty() && normal == password)
+}
+
 fn valid_password(password: &str) -> bool {
     password.len() <= 127 && !password.contains('\0')
 }
@@ -361,9 +367,18 @@ pub fn next_tools(files: &[FileInfo], steps: &[impl AsRef<str>]) -> Option<Vec<&
 }
 
 /// True if the steps of the ring can follow each other for these files.
+/// The app runs a ring for all the files together if a step joins them, and for each file if not.
 pub fn ring_fits(files: &[FileInfo], ring: &Ring) -> bool {
     let steps: Vec<_> = ring.steps.iter().map(|step| step.tool.as_str()).collect();
-    Files::of(files).after(&steps).is_some()
+    let options: Vec<_> = ring.steps.iter().map(|step| &step.options).collect();
+    let fits = |files: &[FileInfo]| Files::of(files).after_with(&steps, &options).is_some();
+    let joins = steps
+        .iter()
+        .any(|step| find(step).is_some_and(|tool| tool.joins));
+    match joins {
+        true => fits(files),
+        false => !files.is_empty() && files.iter().all(|file| fits(std::slice::from_ref(file))),
+    }
 }
 
 fn in_order(steps: &[impl AsRef<str>]) -> bool {
@@ -483,11 +498,21 @@ impl Files {
     }
 
     /// The files after these steps. None: a step does not fit.
-    fn after(mut self, steps: &[impl AsRef<str>]) -> Option<Self> {
+    fn after(self, steps: &[impl AsRef<str>]) -> Option<Self> {
+        self.after_with(steps, &[])
+    }
+
+    /// `options`: the saved options of the steps, if they are known. split with ranges then gives a known
+    /// number of files.
+    fn after_with(
+        mut self,
+        steps: &[impl AsRef<str>],
+        options: &[&HashMap<String, String>],
+    ) -> Option<Self> {
         if steps.len() > MAX_STEPS || !in_order(steps) {
             return None;
         }
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
             let tool = find(step.as_ref()).filter(|tool| self.fits(tool))?;
             let made = match tool.id {
                 "pdf_to_image" => Kind::Image,
@@ -516,7 +541,26 @@ impl Files {
                     kinds = vec![joined];
                     (1, 1)
                 }
-                "split" | "pdf_to_image" => (self.count.0, MAX_FILES),
+                "split" => match options.get(index) {
+                    // Each part of the list ("1-2,3") is one file. "each" with a list: one file for each page.
+                    Some(options) => {
+                        let pages = parse_pages(value("split", options, "pages"));
+                        let parts = match (value("split", options, "mode"), pages) {
+                            ("ranges", Some(groups)) => Some(groups.len()),
+                            (_, Some(groups)) => Some(groups.concat().len()),
+                            _ => None,
+                        };
+                        match parts {
+                            Some(parts) => (
+                                (self.count.0 * parts).min(MAX_FILES),
+                                (self.count.1.saturating_mul(parts)).min(MAX_FILES),
+                            ),
+                            None => (self.count.0, MAX_FILES),
+                        }
+                    }
+                    None => (self.count.0, MAX_FILES),
+                },
+                "pdf_to_image" => (self.count.0, MAX_FILES),
                 _ => self.count,
             };
             self.kinds = kinds;
@@ -623,7 +667,7 @@ fn check_options(
             "choice" => option.choices.contains(&value),
             _ if value.is_empty() => !option.required || (ring && option.kind == "password"),
             "pages" => parse_pages(value).is_some(),
-            _ => valid_password(value),
+            _ => valid_password(value) && normal_password(value),
         }
     };
     let ranges = value(tool.id, options, "mode") == "ranges";
