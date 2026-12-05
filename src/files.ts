@@ -37,15 +37,17 @@ export function fileGrid({ files, password, preview, change, remove }: Grid) {
         (src) => sheet.replaceChildren(h("img", { src, alt: "", draggable: false })),
         (error: unknown) => {
           console.warn("preview", error); // The card keeps the name, with a neutral page.
+          thumbs.delete(path); // The next grid asks again: the failure can be temporary.
           sheet.replaceChildren(h("span", { className: "blank" }));
         },
       );
     }
   }, { rootMargin: "300px" });
 
-  function moved(card: Element, button?: HTMLElement) {
+  function moved(card: Element, button?: HTMLButtonElement) {
     number();
-    button?.focus();
+    // At the edge, the button is now disabled: another button of the card gets the focus.
+    (button?.disabled ? card.querySelector<HTMLElement>("button:enabled") : button)?.focus();
     status.textContent = t("files.moved", { name: name(paths.get(card)!), position: order().indexOf(paths.get(card)!) + 1 });
     change(order());
   }
@@ -72,12 +74,12 @@ export function fileGrid({ files, password, preview, change, remove }: Grid) {
       h("div", { className: "actions" },
         action("back", "left", (event) => {
           card.previousElementSibling?.before(card);
-          moved(card, event.currentTarget as HTMLElement);
+          moved(card, event.currentTarget as HTMLButtonElement);
         }),
         action("remove", "close", () => remove(file.path)),
         action("forward", "right", (event) => {
           card.nextElementSibling?.after(card);
-          moved(card, event.currentTarget as HTMLElement);
+          moved(card, event.currentTarget as HTMLButtonElement);
         })));
     paths.set(card, file.path);
     list.append(card);

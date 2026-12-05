@@ -80,7 +80,7 @@ test("the two languages have the same texts, also for each tool and option", () 
 const ring = (id: string, ...steps: string[]): Ring => ({ id, name: id, steps: steps.map((tool) => ({ tool, options: {} })) });
 
 test("a ring step that cannot follow the steps before it is the bad step", async () => {
-  const next = async (before: string[]) => nextTools([], before);
+  const next = async (before: string[]) => nextTools([], before) ?? [];
   expect(await badStep(ring("a", "merge", "compress", "protect").steps, next)).toBe(-1);
   expect(await badStep(ring("b", "protect", "compress").steps, next)).toBe(1);
   expect(await badStep(ring("c", "compress", "unlock").steps, next)).toBe(1);
@@ -90,6 +90,31 @@ test("the mock: next_tools follows the files of each step", () => {
   expect(nextTools(["/a.pdf"], [])).not.toContain("merge");
   expect(nextTools(["/a.jpg", "/b.jpg"], ["image_to_pdf"])).toContain("compress");
   expect(nextTools(["/a.pdf"], ["to_markdown"])).toEqual([]);
+  // Clean keeps the kind: a photo stays a photo, so compress cannot follow.
+  expect(nextTools(["/a.jpg"], ["clean"])).not.toContain("compress");
+  expect(nextTools(["/a.pdf"], ["clean"])).toContain("compress");
+});
+
+test("the mock: the order rules of Rust", () => {
+  // Each tool one time, no undo of the previous step, unlock only first, protect only last, a maximum of 10 steps.
+  expect(nextTools([], ["compress"])).not.toContain("compress");
+  expect(nextTools([], ["compress", "clean"])).not.toContain("compress");
+  expect(nextTools([], ["image_to_pdf"])).not.toContain("pdf_to_image");
+  expect(nextTools([], ["pdf_to_image"])).not.toContain("image_to_pdf");
+  expect(nextTools([], ["compress"])).not.toContain("unlock");
+  expect(nextTools([], ["protect"])).toEqual([]);
+  // An order that Rust rejects: null, the command rejects it with invalid_option.
+  expect(nextTools([], ["protect", "compress"])).toBeNull();
+  expect(nextTools([], ["compress", "compress"])).toBeNull();
+  expect(nextTools(["/a.jpg"], ["compress"])).toBeNull();
+  const ten = ["merge", "compress", "clean", "rotate", "repair", "split", "remove", "extract", "organize", "pdf_to_image"];
+  expect(nextTools([], ten)).toEqual([]);
+});
+
+test("a prefix that next_tools rejects permits no tools: its next step is the bad step", async () => {
+  const next = async (before: string[]) => nextTools([], before) ?? Promise.reject("invalid_option");
+  expect(await badStep(ring("a", "protect", "compress", "clean").steps, next)).toBe(1);
+  await expect(badStep(ring("b", "clean").steps, () => Promise.reject("internal"))).rejects.toBe("internal");
 });
 
 test("a ring asks for its passwords, and each step gets only its own", () => {
@@ -109,4 +134,11 @@ test("My Rings shows 3 rings, the rings that fit first, and all of them on reque
   expect(shown(list, active, false).map((one) => one.id)).toEqual(["d", "e", "a"]);
   expect(shown(list, active, true)).toHaveLength(5);
   expect(move(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
+});
+
+test("Split keeps its page list only in 'ranges' mode, also in a ring", () => {
+  const split = (options: Record<string, string>) => ({ id: "s", name: "S", steps: [{ tool: "split", options }] });
+  expect(chain(split({ mode: "each", pages: "2" }), tools, {}).first.options).toEqual({ mode: "each" });
+  expect(chain(split({ pages: "2" }), tools, {}).first.options).toEqual({});
+  expect(chain(split({ mode: "ranges", pages: "2" }), tools, {}).first.options).toEqual({ mode: "ranges", pages: "2" });
 });

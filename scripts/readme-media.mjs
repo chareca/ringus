@@ -12,8 +12,9 @@ const url = `http://localhost:${port}`;
 mkdirSync(out, { recursive: true });
 
 const server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--port", String(port), "--strictPort"], { stdio: "ignore" });
-const browser = await chromium.launch();
+let browser;
 try {
+  browser = await chromium.launch();
   for (let i = 0; i < 50; i++) {
     if (await fetch(url).then(() => true, () => false)) break;
     await new Promise((done) => setTimeout(done, 200));
@@ -83,6 +84,6 @@ try {
   await mini.screenshot({ path: join(out, "mini.png") });
   await mini.context().close();
 } finally {
-  await browser.close();
+  await browser?.close();
   server.kill();
 }

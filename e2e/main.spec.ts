@@ -596,6 +596,9 @@ test("make, edit and delete a ring", async ({ page, axe }) => {
   // Protect first: the next step cannot follow it.
   await page.getByRole("button", { name: "Subir el paso 2, Proteger PDF" }).click();
   await expect(page.getByRole("button", { name: "Subir el paso 2, Comprimir PDF" })).toBeVisible();
+  // Rust rejects this order in next_tools: the editor marks the step and explains why no step can be added.
+  await expect(page.getByText("Este paso no puede ir acá.")).toBeVisible();
+  await expect(page.locator("#add-step-hint")).toHaveText("Hay un paso en un lugar que no sirve.");
   await page.getByRole("button", { name: "Guardar el ring" }).click();
   await expect(page.getByText("Este paso no puede ir acá.")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveText("Hay un paso en un lugar que no sirve.");
@@ -897,4 +900,76 @@ test("with files, a new ring that fits is active after the save, and the editor 
   await expect(rings(page).getByRole("button", { name: "Comprimir fuerte" })).toBeEnabled();
   await rings(page).getByRole("button", { name: "Comprimir fuerte" }).click();
   await expect(page.getByText("Este ring no sirve para estos archivos.")).toHaveCount(0);
+});
+
+test("a Split step in 'each page' mode never keeps a hidden page list", async ({ page }) => {
+  const calls = runs(page);
+  await page.addInitScript(() => {
+    if (localStorage.getItem("rings")) return;
+    // A ring of an older version: "each" mode with a page list.
+    localStorage.setItem("rings", JSON.stringify([{ id: "old", name: "Viejo", steps: [{ tool: "split", options: { mode: "each", pages: "2" } }] }]));
+  });
+  await page.goto("/");
+  await choose(page, "a.pdf");
+  await rings(page).getByRole("button", { name: "Viejo" }).click();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  expect(calls).toEqual(["run split a.pdf {\"mode\":\"each\"}"]);
+
+  // The editor: ranges with a page list, then back to each page.
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre").fill("Partes");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Dividir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await page.getByRole("radio", { name: "Las partes que elija" }).check();
+  await page.getByLabel("Páginas").fill("2");
+  await page.getByLabel("Páginas").blur();
+  await page.getByRole("radio", { name: "Un archivo por página" }).check();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «Partes».");
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!).find((ring: { name: string }) => ring.name === "Partes"));
+  expect(saved.steps).toEqual([{ tool: "split", options: { mode: "each" } }]);
+});
+
+test("a late save of a ring refreshes the rings, but does not close a newer editor", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre").fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre").fill("Otro");
+  await page.waitForTimeout(1000); // The mock saves "tarde" after 700 ms.
+  await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeVisible();
+  await expect(page.getByLabel("Nombre")).toHaveValue("Otro");
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await expect(rings(page).getByRole("button", { name: "tarde" })).toBeVisible();
+});
+
+test("file cards: the focus stays on an enabled button after a move to the edge", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "a.pdf", "b.pdf", "c.pdf");
+  await page.locator(".drop .cta").click();
+  await page.getByRole("button", { name: "Mover b.pdf después" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".file-grid .name")).toHaveText(["a.pdf", "c.pdf", "b.pdf"]);
+  await expect(page.getByRole("button", { name: "Mover b.pdf antes" })).toBeFocused();
+  // End goes to the last card. Its forward button is disabled, so another button gets the focus.
+  await page.getByRole("button", { name: "Mover a.pdf después" }).focus();
+  await page.keyboard.press("End");
+  await expect(page.getByRole("button", { name: "Mover b.pdf antes" })).toBeFocused();
+});
+
+test("file cards: a preview that failed one time is asked again", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "unavez.pdf", "b.pdf");
+  await page.locator(".drop .cta").click();
+  await expect(page.locator(".file-grid .page").first().locator(".blank")).toBeVisible();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.locator(".drop .cta").click();
+  await expect(page.locator(".file-grid .page").first().locator("img")).toBeVisible();
 });

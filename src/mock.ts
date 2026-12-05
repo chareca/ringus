@@ -2,7 +2,7 @@
 // "protegido" needs the password 1234 ("protegido2": 5678), "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
 // "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
 // The address "/?tarde" has a slow list of tools.
-// "sinprograma" does not find markitdown. "soloring" gets no tools, only rings (a state of the mini window).
+// "sinprograma" does not find markitdown. "unavez" has a first preview that fails. A ring with "tarde" in its name saves slowly. "soloring" gets no tools, only rings (a state of the mini window).
 // The rings stay in the localStorage of the browser, so that the two windows see the same rings.
 import type { Backend } from "./backend";
 import type { ErrorCode, FileInfo, Handoff, Option, Ring, Tool } from "./contract";
@@ -33,6 +33,8 @@ export const tools: Tool[] = [
 const fail = (code: ErrorCode) => Promise.reject(code);
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const cancelled = new Set<string>();
+/** "unavez": the first preview fails. */
+const failedOnce = new Set<string>();
 
 function check(path: string, password?: string): ErrorCode | undefined {
   const key = path.includes("protegido2") ? "5678" : "1234";
@@ -69,19 +71,47 @@ const fitting = (files: FileInfo[]) =>
   ).map((rule) => rule.id);
 
 const LAST = ["protect", "restrict", "to_markdown"];
+const MAX_STEPS = 10;
 
-/** The files after a step. A tool that joins makes one PDF. */
-function after(files: FileInfo[], step: string): FileInfo[] {
-  if (tools.find((item) => item.id === step)?.joins) return [{ path: "joined.pdf", kind: "pdf", locked: false }];
-  const kind = step === "pdf_to_image" ? "image" : "pdf";
-  return files.map((file) => ({ ...file, kind, locked: false }));
+/** The order rules of src-tauri/src/tools.rs (check_order). */
+function inOrder(steps: string[]) {
+  return steps.length <= MAX_STEPS && steps.every((step, i) => {
+    const previous = steps[i - 1];
+    const undo = (previous === "image_to_pdf" && step === "pdf_to_image") || (previous === "pdf_to_image" && step === "image_to_pdf");
+    return !(i > 0 && step === "unlock") && !(i < steps.length - 1 && LAST.includes(step)) && !undo && !steps.slice(0, i).includes(step);
+  });
 }
 
-/** The command next_tools. Without files (the ring editor) only the rules of the order apply. */
-export function nextTools(paths: string[], steps: string[]) {
-  if (steps.some((step) => LAST.includes(step))) return [];
-  const ids = paths.length ? fitting(steps.reduce(after, paths.map(info))) : RULES.map((rule) => rule.id);
-  return ids.filter((id) => !(steps.length && id === "unlock"));
+/** The files after a step. A tool that joins makes one PDF. Clean keeps the kind. */
+function after(files: FileInfo[], step: string): FileInfo[] {
+  const made = step === "pdf_to_image" ? "image" : step === "to_markdown" ? "unsupported" : "pdf";
+  const next = files.map((file): FileInfo => {
+    const kind = step === "clean" ? file.kind : made;
+    return { ...file, kind, locked: (file.locked && kind === "pdf" && step !== "unlock") || step === "protect" };
+  });
+  return tools.find((item) => item.id === step)?.joins ? [{ path: "joined.pdf", kind: made, locked: next.some((file) => file.locked) }] : next;
+}
+
+/** The files after the steps, or null: a step does not fit. */
+function through(files: FileInfo[], steps: string[]) {
+  for (const step of steps) {
+    if (!fitting(files).includes(step)) return null;
+    files = after(files, step);
+  }
+  return files;
+}
+
+/**
+ * The command next_tools. null: Rust rejects the steps (invalid_option).
+ * Without files (the ring editor): only the rules of the order apply.
+ */
+export function nextTools(paths: string[], steps: string[]): string[] | null {
+  if (!inOrder(steps)) return null;
+  const files = paths.length ? through(paths.map(info), steps) : [];
+  if (!files) return null;
+  if (steps.length >= MAX_STEPS || LAST.includes(steps.at(-1) ?? "")) return [];
+  const ids = paths.length ? fitting(files) : RULES.map((rule) => rule.id);
+  return ids.filter((id) => inOrder([...steps, id]));
 }
 
 // As in src-tauri/src/rings.rs: the default options, and a strong compression for the photos.
@@ -102,7 +132,7 @@ function rings(): Ring[] {
 const keep = (list: Ring[]) => localStorage.setItem("rings", JSON.stringify(list));
 
 /** The ring fits the files: each step can follow the steps before it. */
-const fits = (paths: string[], ring: Ring) => ring.steps.every((one, i) => nextTools(paths, ring.steps.slice(0, i).map((s) => s.tool)).includes(one.tool));
+const fits = (paths: string[], ring: Ring) => ring.steps.every((one, i) => nextTools(paths, ring.steps.slice(0, i).map((s) => s.tool))?.includes(one.tool));
 
 const handoffs = (): Handoff[] => JSON.parse(localStorage.getItem("handoff") ?? "[]");
 
@@ -134,7 +164,8 @@ export const mock: Backend = {
     addEventListener("storage", (event) => event.key === "handoff" && receive());
   },
   async run(job, onProgress) {
-    console.info("run", job.tool, job.inputs.map((path) => path.split("/").pop()).join(" "));
+    const options = Object.keys(job.options).length ? [JSON.stringify(job.options)] : [];
+    console.info("run", job.tool, job.inputs.map((path) => path.split("/").pop()).join(" "), ...options);
     if (job.inputs[0]!.includes("tarde")) await wait(700);
     const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);
     if (code && job.tool !== "repair") return fail(code);
@@ -157,9 +188,10 @@ export const mock: Backend = {
     return (joined ? job.inputs.slice(0, 1) : job.inputs).map((input) =>
       (job.outputDir ? `${job.outputDir}/${input.split("/").pop()}` : input).replace(/\.\w+$/, last === "to_markdown" ? ".md" : `-${last}.pdf`));
   },
-  nextTools: async (paths, steps) => nextTools(paths, steps),
+  nextTools: async (paths, steps) => nextTools(paths, steps) ?? fail("invalid_option"),
   listRings: async () => rings(),
   async saveRing(ring) {
+    if (ring.name.includes("tarde")) await wait(700);
     const known = (one: Ring["steps"][number]) => tools.find((item) => item.id === one.tool)?.options.filter((option) => option.kind !== "password");
     const bad = !ring.name.trim() || !ring.steps.length || ring.steps.some((one) => !known(one) || Object.keys(one.options).some((id) => !known(one)!.some((option) => option.id === id)));
     if (bad || !fits([], ring)) return fail("invalid_option");
@@ -176,6 +208,7 @@ export const mock: Backend = {
     return code ? fail(code) : 12;
   },
   async preview(path, page, password) {
+    if (path.includes("unavez") && !failedOnce.has(path)) return (failedOnce.add(path), fail("internal"));
     const code = check(path, password);
     if (code) return fail(code);
     const photo = info(path).kind === "image";

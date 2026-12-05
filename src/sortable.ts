@@ -19,7 +19,8 @@ export function sortable(list: HTMLElement, card: string, drag: false | ((moved:
     event.preventDefault();
     const next = all[Math.max(0, Math.min(all.length - 1, all.indexOf(item) + step))]!;
     const index = [...item.querySelectorAll("button")].indexOf(event.target as HTMLButtonElement);
-    next.querySelectorAll("button")[Math.max(0, index)]?.focus();
+    const same = next.querySelectorAll("button")[Math.max(0, index)];
+    (same?.disabled ? next.querySelector<HTMLElement>("button:enabled") : same)?.focus();
   });
   // After a change of the cards: the first card is the current one.
   const reset = () => current(list.querySelector(card));

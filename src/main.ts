@@ -7,7 +7,7 @@ import { pageGrid } from "./grid";
 import { t } from "./i18n";
 import { parsePages } from "./pages";
 import { ring } from "./ring";
-import { badStep, chain, move, secrets, shown } from "./rings";
+import { badStep, chain, following, move, normal, secrets, shown } from "./rings";
 import { start, toCode, type Failure } from "./run";
 import { openSettings } from "./settings";
 import { describe, filesLabel, name, whyNot } from "./tools";
@@ -371,8 +371,12 @@ function fileList(current: Open) {
 
 // Ring editor
 
+/** The draft of the open editor. A save or a delete that ends late closes only its own editor. */
+let editing: Ring | undefined;
+
 /** from: the ring screen that opened the editor. A new ring has no `from`. */
 function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from ?? { id: "", name: "", steps: [] })) {
+  editing = draft;
   const problem = h("p", { className: "error", role: "alert" });
   const { el: nameField, input: nameInput, setError: nameError } = field(t("ring.name"), t("ring.name.hint"), { value: draft.name, maxLength: 60, autocomplete: "off" });
   nameInput.oninput = () => {
@@ -398,6 +402,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     (target ?? app.querySelector<HTMLElement>("#add-step:enabled") ?? app.querySelector("h1"))?.focus();
   };
   const leave = (next: Open | undefined) => {
+    editing = undefined;
     screen = "home"; // Not busy now: the files that wait can open.
     showTool(next);
     void resume();
@@ -476,12 +481,20 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
   select.setAttribute("aria-describedby", "add-step-hint");
   const row = h("div", { className: "add-row" }, select, add);
   const steps = draft.steps.map((step) => step.tool);
-  void backend.nextTools([], steps).then((ids) => {
+  // Rust rejects an order that it does not permit: then no step can follow, and the reason is the order.
+  let rejected = false;
+  const next = following((before) => backend.nextTools([], before).catch((error: unknown) => {
+    rejected = error === "invalid_option";
+    throw error;
+  }));
+  next(steps).then((ids) => {
     if (!select.isConnected) return;
     select.replaceChildren(...ids.flatMap((id) => (toolOf(id) ? [h("option", { value: id }, t(`tool.${id}`))] : [])));
     select.disabled = add.disabled = !select.options.length;
     row.hidden = select.disabled; // Only the reason stays.
-    addHint.textContent = select.options.length ? "" : t("ring.no_more", { tool: t(`tool.${steps.at(-1)}`) });
+    addHint.textContent = select.options.length ? "" : rejected ? t("ring.order_problem") : t("ring.no_more", { tool: t(`tool.${steps.at(-1)}`) });
+  }, (error: unknown) => {
+    if (select.isConnected) addHint.textContent = t(`error.${toCode(error)}`);
   });
 
   /** Shows the error of each step that cannot follow the steps before it. Returns the index of the first one, or -1. */
@@ -490,7 +503,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     orderErrors.forEach((el, i) => (el.textContent = i === bad ? t("ring.order") : ""));
     return bad;
   };
-  if (draft.steps.length) void checkOrder();
+  if (draft.steps.length) checkOrder().catch(toCode); // toCode writes the cause to the console.
 
   const save = h("button", { className: "cta" }, t("ring.save"));
   const form = h("form", { noValidate: true },
@@ -519,13 +532,14 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
         problem.textContent = t("ring.order_problem");
         return app.querySelector<HTMLElement>(`#step-${bad}`)?.parentElement?.querySelector("button")?.focus();
       }
-      const ring = await backend.saveRing({ ...draft, name: draft.name.trim() });
+      const ring = await backend.saveRing({ ...draft, name: draft.name.trim(), steps: draft.steps.map(normal) });
       await reload();
+      if (editing !== draft) return; // The user left this editor during the save.
       leave(from ? (rings.find((item) => item.id === ring.id) ?? undefined) : undefined);
       notice.textContent = t("ring.saved", { name: ring.name });
     } catch (error) {
       const code = toCode(error);
-      problem.textContent = code === "invalid_option" ? t("ring.invalid") : t(`error.${code}`);
+      if (editing === draft) problem.textContent = code === "invalid_option" ? t("ring.invalid") : t(`error.${code}`);
     } finally {
       save.disabled = false;
     }
@@ -536,6 +550,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     try {
       await backend.deleteRing(from.id);
       await reload();
+      if (editing !== draft) return; // The user left this editor during the delete.
       leave(undefined);
       notice.textContent = t("ring.deleted", { name: from.name });
     } catch (error) {
