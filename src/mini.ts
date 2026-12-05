@@ -69,8 +69,9 @@ async function inspect(added: string[]) {
   const result = await Promise.all([backend.inspect(request), backend.listRings().catch(() => [])]).catch((error: unknown) => {
     if (asked === request) asked = undefined;
     for (const path of request) waiting.delete(path); // If not, the next inspection fails too.
-    throw error;
+    notice.textContent = t(`error.${toCode(error)}`);
   });
+  if (!result) return;
   if (asked !== request) return; // There are newer files.
   asked = undefined;
   if (busy) return sayWait();

@@ -84,12 +84,13 @@ export function nextTools(paths: string[], steps: string[]) {
   return ids.filter((id) => !(steps.length && id === "unlock"));
 }
 
+// As in src-tauri/src/rings.rs: the default options, and a strong compression for the photos.
 const step = (tool: string, options: Record<string, string> = {}) => ({ tool, options });
 const PRESETS: Ring[] = [
-  { id: "ready", name: "Listo para mandar|Ready to send", steps: [step("merge"), step("compress", { level: "medium" })] },
-  { id: "photos", name: "Fotos a PDF liviano|Photos to a light PDF", steps: [step("image_to_pdf", { size: "fit", margin: "none" }), step("compress", { level: "high" })] },
-  { id: "traces", name: "Compartir sin rastros|Share without traces", steps: [step("clean"), step("compress", { level: "medium" })] },
-  { id: "secret", name: "Confidencial|Confidential", steps: [step("clean"), step("protect")] },
+  { id: "preset1", name: "Listo para mandar|Ready to send", steps: [step("merge"), step("compress")] },
+  { id: "preset2", name: "Fotos a PDF liviano|Photos to a light PDF", steps: [step("image_to_pdf"), step("compress", { level: "high" })] },
+  { id: "preset3", name: "Compartir sin rastros|Share without traces", steps: [step("clean"), step("compress")] },
+  { id: "preset4", name: "Confidencial|Confidential", steps: [step("clean"), step("protect")] },
 ];
 
 function rings(): Ring[] {
@@ -133,6 +134,7 @@ export const mock: Backend = {
     addEventListener("storage", (event) => event.key === "handoff" && receive());
   },
   async run(job, onProgress) {
+    console.info("run", job.tool, job.inputs.map((path) => path.split("/").pop()).join(" "));
     if (job.inputs[0]!.includes("tarde")) await wait(700);
     const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);
     if (code && job.tool !== "repair") return fail(code);
@@ -173,14 +175,34 @@ export const mock: Backend = {
     const code = check(path, password);
     return code ? fail(code) : 12;
   },
-  async preview(_path, page) {
-    const canvas = Object.assign(document.createElement("canvas"), { width: 240, height: page % 5 ? 340 : 170 });
+  async preview(path, page, password) {
+    const code = check(path, password);
+    if (code) return fail(code);
+    const photo = info(path).kind === "image";
+    const canvas = Object.assign(document.createElement("canvas"), { width: 240, height: photo ? 160 : page % 5 ? 340 : 170 });
     const pen = canvas.getContext("2d")!;
+    const hue = [...path].reduce((sum, letter) => sum + letter.charCodeAt(0), 0) % 360;
+    if (photo) {
+      // A landscape: sky, sun and hills.
+      pen.fillStyle = `hsl(${hue} 60% 70%)`;
+      pen.fillRect(0, 0, 240, 160);
+      pen.fillStyle = "#ffd36b";
+      pen.beginPath();
+      pen.arc(180, 45, 22, 0, 7);
+      pen.fill();
+      pen.fillStyle = `hsl(${(hue + 120) % 360} 45% 35%)`;
+      pen.beginPath();
+      pen.ellipse(70, 170, 140, 70, 0, 0, 7);
+      pen.fill();
+      return (await new Promise<Blob>((done) => canvas.toBlob((blob) => done(blob!)))).arrayBuffer();
+    }
     pen.fillStyle = "#fff";
     pen.fillRect(0, 0, 240, 340);
+    pen.fillStyle = `hsl(${hue} 55% 40%)`;
+    pen.fillRect(0, 0, 240, 12);
     pen.fillStyle = "#333";
     pen.font = "bold 22px sans-serif";
-    pen.fillText(`Capítulo ${page}`, 24, 44);
+    pen.fillText(page === 1 ? path.split("/").pop()!.replace(/\.\w+$/, "").slice(0, 14) : `Capítulo ${page}`, 24, 50);
     pen.fillStyle = "#bbb";
     for (let y = 66; y < canvas.height - 24; y += 14) pen.fillRect(24, y, 110 + ((y * page * 7) % 82), 5);
     return (await new Promise<Blob>((done) => canvas.toBlob((blob) => done(blob!)))).arrayBuffer();

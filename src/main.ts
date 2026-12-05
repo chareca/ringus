@@ -2,6 +2,7 @@ import "./style.css";
 import { backend } from "./backend";
 import type { ErrorCode, Family, FileInfo, Inspection, Option, Ring, Tool } from "./contract";
 import { field, h, icon } from "./dom";
+import { fileGrid } from "./files";
 import { pageGrid } from "./grid";
 import { t } from "./i18n";
 import { parsePages } from "./pages";
@@ -346,22 +347,25 @@ function toolScreen(current: Open) {
 }
 
 function fileList(current: Open) {
-  const action = (key: string, image: string, file: string, disabled: boolean, change: () => void) =>
-    h("button", { type: "button", disabled, "aria-label": t(`files.${key}`, { name: name(file) }), title: t(`files.${key}`, { name: name(file) }), onclick: change }, icon(image));
-  // The order is important for a tool that joins, and for a ring (it can join in a later step).
-  const ordered = files.length > 1 && (isRing(current) || current.joins);
-  const swap = (a: number, b: number) => {
-    [files[a], files[b]] = [files[b]!, files[a]!];
-    toolScreen(current);
-  };
-  const rows = files.map((file, i) =>
-    h("li", {},
-      h("span", { className: "name", title: file }, name(file)),
-      ordered && action("up", "up", file, i === 0, () => swap(i, i - 1)),
-      ordered && action("down", "down", file, i === files.length - 1, () => swap(i, i + 1)),
-      action("remove", "close", file, false, () => void setFiles((asked ?? files).filter((other) => other !== file), current))));
+  const remove = (file: string) => void setFiles((asked ?? files).filter((other) => other !== file), current);
+  // The order is important when the files join: then a grid of cards, as in iLovePDF. If not, a simple list.
+  const joins = isRing(current) ? chain(current, tools, {}).joins : current.joins;
+  const list = !files.length
+    ? h("p", {}, t("files.empty"))
+    : joins
+      ? fileGrid({
+          files: files.map((path) => found.files.find((file) => file.path === path) ?? { path, kind: "pdf", locked: false }),
+          password: (path) => passwords.get(path),
+          preview: (path, password) => backend.preview(path, 1, password),
+          change: (order) => (files = order),
+          remove,
+        })
+      : h("ol", {}, ...files.map((file) =>
+          h("li", {},
+            h("span", { className: "name", title: file }, name(file)),
+            h("button", { type: "button", "aria-label": t("files.remove", { name: name(file) }), title: t("files.remove", { name: name(file) }), onclick: () => remove(file) }, icon("close")))));
   return h("section", { className: files.length ? "files" : "files empty", "aria-label": t("files.list") },
-    files.length ? h("ol", {}, ...rows) : h("p", {}, t("files.empty")),
+    list,
     button(t(files.length ? "files.add" : "home.choose"), () => void pick(), "secondary"));
 }
 
@@ -375,11 +379,24 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     draft.name = nameInput.value;
     if (draft.name.trim()) nameError("");
   };
-  const checkName = () => (nameError(draft.name.trim() ? "" : t("ring.name.error")), draft.name.trim() !== "");
+  const checkName = () => {
+    const text = draft.name.trim();
+    const same = (other: string) => other.trim().toLocaleLowerCase() === text.toLocaleLowerCase();
+    const error = !text ? t("ring.name.error") : rings.some((item) => item.id !== draft.id && same(item.name)) ? t("ring.name.taken") : "";
+    nameError(error);
+    return !error;
+  };
   nameInput.onchange = checkName;
   const checks: (() => boolean)[] = [checkName];
   const orderErrors: HTMLElement[] = [];
-  const again = () => editorScreen(from, draft);
+  /** Draws the editor again. focus: the step and the button that get the focus (the labels contain the step number). */
+  const again = (focus?: { step: number; key: string }) => {
+    editorScreen(from, draft);
+    if (!focus) return;
+    const item = app.querySelectorAll(".step")[focus.step];
+    const target = item?.querySelector<HTMLButtonElement>(`.${focus.key}:enabled`) ?? item?.querySelector<HTMLButtonElement>("button:enabled");
+    (target ?? app.querySelector<HTMLElement>("#add-step:enabled") ?? app.querySelector("h1"))?.focus();
+  };
   const leave = (next: Open | undefined) => {
     screen = "home"; // Not busy now: the files that wait can open.
     showTool(next);
@@ -391,7 +408,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     const toolName = t(`tool.${id}`);
     const n = { n: i + 1, tool: toolName };
     const action = (key: string, image: string, disabled: boolean, change: () => void) =>
-      h("button", { type: "button", disabled, "aria-label": t(`ring.${key}`, n), title: t(`ring.${key}`, n), onclick: change }, icon(image));
+      h("button", { type: "button", className: key, disabled, "aria-label": t(`ring.${key}`, n), title: t(`ring.${key}`, n), onclick: change }, icon(image));
     const order = h("p", { className: "error", id: `step-${i}-order` });
     orderErrors.push(order);
     const own = (tool?.options ?? []).flatMap((option): HTMLElement[] => {
@@ -436,9 +453,12 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     return h("li", { className: "step", "aria-labelledby": `step-${i}` },
       h("div", { className: "step-head" },
         h("h3", { id: `step-${i}` }, t("ring.step", n)),
-        action("up", "up", i === 0, () => ((draft.steps = move(draft.steps, i, i - 1)), again())),
-        action("down", "down", i === draft.steps.length - 1, () => ((draft.steps = move(draft.steps, i, i + 1)), again())),
-        action("remove", "close", false, () => (draft.steps.splice(i, 1), again()))),
+        action("up", "up", i === 0, () => ((draft.steps = move(draft.steps, i, i - 1)), again({ step: i - 1, key: "up" }))),
+        action("down", "down", i === draft.steps.length - 1, () => ((draft.steps = move(draft.steps, i, i + 1)), again({ step: i + 1, key: "down" }))),
+        action("remove", "close", false, () => {
+          draft.steps.splice(i, 1);
+          again({ step: Math.min(i, draft.steps.length - 1), key: "remove" });
+        })),
       order,
       ...own);
   };
@@ -500,7 +520,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
         return app.querySelector<HTMLElement>(`#step-${bad}`)?.parentElement?.querySelector("button")?.focus();
       }
       const ring = await backend.saveRing({ ...draft, name: draft.name.trim() });
-      rings = await backend.listRings();
+      await reload();
       leave(from ? (rings.find((item) => item.id === ring.id) ?? undefined) : undefined);
       notice.textContent = t("ring.saved", { name: ring.name });
     } catch (error) {
@@ -515,12 +535,18 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     if (!from || !(await confirmDelete(from))) return;
     try {
       await backend.deleteRing(from.id);
-      rings = await backend.listRings();
+      await reload();
       leave(undefined);
       notice.textContent = t("ring.deleted", { name: from.name });
     } catch (error) {
       problem.textContent = t(`error.${toCode(error)}`);
     }
+  }
+
+  /** The new rings. With files, the rings that fit them change too. */
+  async function reload() {
+    rings = await backend.listRings();
+    if (files.length) found = await backend.inspect(files);
   }
 
   const label = t(from ? "ring.title_edit" : "ring.title_new");

@@ -43,6 +43,7 @@ A desktop app for PDF files, for persons without technical knowledge. The ring i
 - A tool has its files and pages on the left, and its options on the right. Below 760 px, there is one column.
 - The mini window is 360 × 440 px. The best tool is the largest button.
 - The design sizes are 1100 × 720 and 800 × 600. The layout must work from 320 px.
+- The tool screen and the ring editor are in the center of the window, with a maximum width of 1160 px. On macOS, their content starts below the three buttons of the window.
 
 ## Elevation & Depth
 There are no soft shadows. Use `panel` to separate areas.
@@ -60,6 +61,8 @@ There are no soft shadows. Use `panel` to separate areas.
 - **Switch**: it lights up like an ember.
 - **Page grid**: each action works with the pointer and with the keyboard.
 - **Errors**: each error has one button with the next step.
+- **My Rings**: a family of the home screen with the saved chains of tools ("rings"). Its name is "My Rings" in all the languages (decision of the user). In Spanish, a saved chain is a "ring"; the fire ring of the window is an "anillo".
+- **Files of a tool that joins them**: a grid of cards with the thumbnail of the first page, the position and the short name, as in iLovePDF. The user moves a card with the pointer or with its buttons. A locked PDF shows a lock until the app has its password. Other tools show a simple list, because the order is not important.
 
 ## Motion
 - The fire moves while the window is visible. Limits: 12 frames each second, no work when the document is hidden, and no new memory in each frame.
