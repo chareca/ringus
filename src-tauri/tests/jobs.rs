@@ -2148,8 +2148,27 @@ fn a_jpeg_that_clean_cannot_read_stops_the_job() {
     let input = write(&dir, "inline.pdf", data);
     assert_eq!(
         run(&dir, "clean", &[&input], &[]),
-        Err(ErrorCode::DamagedFile)
+        Err(ErrorCode::UnsupportedFile)
     );
+    // An inline image whose end is not certain (LZW): the file is not supported, it is not damaged.
+    let text = fs::read_to_string(pdf(&dir, "lzw.pdf", &["uno"])).unwrap();
+    let content = "BI /W 2 /H 1 /CS /G /BPC 8 /F /LZW ID \u{80}\u{0b} EI";
+    let text = text
+        .replace("/Contents 11 0 R", "/Contents[11 0 R 97 0 R]")
+        .replace(
+            "trailer",
+            &format!(
+                "97 0 obj <</Length {}>> stream\n{content}\nendstream endobj\ntrailer",
+                content.len()
+            ),
+        );
+    let input = write(&dir, "lzw.pdf", text);
+    assert_eq!(
+        run(&dir, "clean", &[&input], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(log.contains("inline image boundary"), "{log}");
     // A very large photo.
     let large = dir.join("large.jpg");
     fs::write(&large, b"\xFF\xD8\xFF\xE0").unwrap();

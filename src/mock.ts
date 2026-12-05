@@ -5,7 +5,7 @@
 // "sinprograma" does not find markitdown. "unavez" has a first preview that fails. A ring with "tarde" in its name saves and deletes slowly. "soloring" gets no tools, only rings (a state of the mini window).
 // The rings stay in the localStorage of the browser, so that the two windows see the same rings.
 import type { Backend } from "./backend";
-import { commandOf, validCommand } from "./commands";
+import { freeCommand, validCommand } from "./commands";
 import type { ErrorCode, FileInfo, Handoff, Option, Ring, Tool } from "./contract";
 
 const choice = (id: string, ...choices: string[]): Option => ({ id, kind: "choice", choices, required: false });
@@ -124,12 +124,21 @@ const PRESETS: Omit<Ring, "command">[] = [
   { id: "preset4", name: "Confidencial|Confidential", steps: [step("clean"), step("protect")] },
 ];
 
-/** The saved rings. A ring of a test, or of an older version, without a command gets one from its name. */
+/**
+ * The saved rings. A ring of a test, or of an older version, without a command gets one from its name, as in Rust:
+ * first the explicit commands, then a derived command that no other ring uses.
+ */
 function rings(): Ring[] {
-  const saved: Omit<Ring, "command">[] | null = JSON.parse(localStorage.getItem("rings") ?? "null");
+  const saved: (Omit<Ring, "command"> & { command?: string })[] | null = JSON.parse(localStorage.getItem("rings") ?? "null");
   const es = navigator.language.startsWith("es");
-  const list = saved ?? PRESETS.map((ring) => ({ ...ring, name: ring.name.split("|")[es ? 0 : 1]! }));
-  return list.map((ring) => ({ command: commandOf(ring.name), ...ring }));
+  const list: (Omit<Ring, "command"> & { command?: string })[] = saved ?? PRESETS.map((ring) => ({ ...ring, name: ring.name.split("|")[es ? 0 : 1]! }));
+  const used = new Set(list.flatMap((ring) => (ring.command ? [ring.command] : [])));
+  return list.map((ring) => {
+    if (ring.command) return { ...ring, command: ring.command };
+    const command = freeCommand(ring.name, used);
+    used.add(command);
+    return { ...ring, command };
+  });
 }
 const keep = (list: Ring[]) => localStorage.setItem("rings", JSON.stringify(list));
 
@@ -199,7 +208,7 @@ export const mock: Backend = {
     const bad = !ring.name.trim() || !ring.steps.length || ring.steps.some((one) => !known(one) || Object.keys(one.options).some((id) => !known(one)!.some((option) => option.id === id)));
     const list = rings();
     // The command: "" makes it from the name. The same rule as Rust (src/commands.ts and src/command-cases.json).
-    const command = ring.command || commandOf(ring.name);
+    const command = ring.command || freeCommand(ring.name, new Set(list.filter((one) => one.id !== ring.id).map((one) => one.command)));
     const taken = list.some((one) => one.id !== ring.id && one.command === command);
     if (bad || !fits([], ring) || !validCommand(command) || taken) return fail("invalid_option");
     const saved = { ...ring, command, id: ring.id || crypto.randomUUID() };

@@ -4,7 +4,7 @@ import { version } from "../package.json";
 import en from "./en.json";
 import es from "./es.json";
 import cases from "./command-cases.json";
-import { commandOf, validCommand } from "./commands";
+import { commandOf, freeCommand, validCommand } from "./commands";
 import type { Ring } from "./contract";
 import { nextTools, tools } from "./mock";
 import { badStep, chain, move, secrets, shown } from "./rings";
@@ -149,4 +149,13 @@ test("the command name of a ring follows the shared cases of Rust and TypeScript
   for (const [name, command] of cases.fromName) expect(commandOf(name!)).toBe(command);
   for (const command of cases.valid) expect(validCommand(command)).toBe(true);
   for (const command of cases.invalid) expect(validCommand(command)).toBe(false);
+});
+
+test("a derived command that is in use gets a suffix, as in Rust", () => {
+  expect(freeCommand("A B", new Set())).toBe("a-b");
+  expect(freeCommand("A-B", new Set(["a-b"]))).toBe("a-b-2");
+  expect(freeCommand("A B", new Set(["a-b", "a-b-2"]))).toBe("a-b-3");
+  expect(freeCommand("日本", new Set())).toBe("ring");
+  const long = "a".repeat(40);
+  expect(freeCommand(long, new Set([long]))).toBe(`${"a".repeat(38)}-2`);
 });

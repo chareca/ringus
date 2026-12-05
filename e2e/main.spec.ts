@@ -1054,3 +1054,16 @@ test("a late save or delete of a ring shows the new list on the home screen, and
   await deleted;
   await expect(rings(page).getByRole("button", { name: "tarde" })).toHaveCount(0);
 });
+
+test("stored rings without a command get commands that differ", async ({ page }) => {
+  await page.addInitScript(() => {
+    const ring = (id: string, name: string) => ({ id, name, steps: [{ tool: "compress", options: {} }] });
+    if (!localStorage.getItem("rings")) localStorage.setItem("rings", JSON.stringify([ring("x", "A B"), ring("y", "A-B")]));
+  });
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "A-B" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await expect(page.getByLabel("Nombre en la terminal")).toHaveValue("a-b-2");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «A-B».");
+});

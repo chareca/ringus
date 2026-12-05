@@ -154,7 +154,6 @@ fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
 
 /// A content stream can contain an image (BI ... ID ... EI). A JPEG or JPEG 2000 inline image can contain
 /// metadata, and its removal must change the content stream. This is rare, so the job stops.
-/// ponytail: the search does not parse the content, so binary data that looks like an inline image also stops the job.
 fn inline(object: &PdfObject) -> Result<()> {
     let (kind, subtype) = (name(object, "Type")?, name(object, "Subtype")?);
     if matches!(kind.as_deref(), Some("EmbeddedFile" | "Metadata"))
@@ -162,79 +161,232 @@ fn inline(object: &PdfObject) -> Result<()> {
     {
         return Ok(());
     }
-    if jpeg_inline(&object.read_stream()?) {
-        return Err(Failure::new(ErrorCode::DamagedFile, "image metadata"));
+    match inline_problem(&object.read_stream()?) {
+        Some(Problem::Jpeg) => Err(Failure::new(ErrorCode::UnsupportedFile, "image metadata")),
+        // repair does not help here, so this is not a damaged file.
+        Some(Problem::Boundary) => Err(Failure::new(
+            ErrorCode::UnsupportedFile,
+            "inline image boundary",
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Problem {
+    /// A JPEG or JPEG 2000 inline image.
+    Jpeg,
+    /// An inline image whose end is not certain.
+    Boundary,
+}
+
+#[cfg(test)]
 fn jpeg_inline(content: &[u8]) -> bool {
-    let space = |byte: u8| b"\0\t\n\x0c\r ".contains(&byte);
-    let delimiter = |byte: u8| b"()<>[]{}/%".contains(&byte);
-    let end = content.len();
+    inline_problem(content).is_some()
+}
+
+/// True if the content has a JPEG or JPEG 2000 inline image, or an inline image whose end is not certain.
+/// The data of an inline image is binary, so this code never guesses its end: after an uncertain image,
+/// a later image could be a JPEG.
+fn inline_problem(content: &[u8]) -> Option<Problem> {
     let mut at = 0;
-    // Some(found): between BI and ID. found: the dictionary names a JPEG or JPEG 2000 filter.
-    let mut image: Option<bool> = None;
-    while at < end {
-        let byte = content[at];
-        if space(byte) {
-            at += 1;
-        } else if byte == b'(' {
-            // A literal string: nested parentheses, and a backslash escapes the next byte.
-            let mut depth = 0;
-            while at < end {
-                match content[at] {
-                    b'\\' => at += 1,
-                    b'(' => depth += 1,
-                    b')' if depth == 1 => break,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                at += 1;
-            }
-            at += 1;
-        } else if byte == b'<' && content.get(at + 1) == Some(&b'<') {
-            at += 2;
-        } else if byte == b'<' || byte == b'%' {
-            // A hex string ends at ">", a comment at the end of the line.
-            let stop = |next: &u8| {
-                if byte == b'<' {
-                    *next == b'>'
-                } else {
-                    b"\r\n".contains(next)
-                }
-            };
-            at += content[at..].iter().position(stop).unwrap_or(end - at) + 1;
-        } else {
-            let start = at;
-            at += 1;
-            if byte == b'/' || !delimiter(byte) {
-                while at < end && !space(content[at]) && !delimiter(content[at]) {
-                    at += 1;
-                }
-            }
-            let token = &content[start..at];
-            match image {
-                None if token == b"BI" => image = Some(false),
-                Some(true) if token == b"ID" => return true,
-                Some(false) if token == b"ID" => {
-                    // The data of the image is binary. It ends before " EI".
-                    let finish = (at..end.saturating_sub(1)).find(|&place| {
-                        space(content[place - 1])
-                            && content[place..].starts_with(b"EI")
-                            && content.get(place + 2).is_none_or(|next| space(*next))
-                    });
-                    at = finish.map_or(end, |finish| finish + 2);
-                    image = None;
-                }
-                Some(_) if token.starts_with(b"/DCT") || token.starts_with(b"/JPX") => {
-                    image = Some(true);
-                }
-                _ => {}
+    while let Some(token) = next_token(content, &mut at) {
+        if token != b"BI" {
+            continue;
+        }
+        let mut dictionary = Vec::new();
+        loop {
+            match next_token(content, &mut at) {
+                Some(b"ID") => break,
+                Some(token) => dictionary.push(token),
+                None => return Some(Problem::Boundary),
             }
         }
+        match image_end(&dictionary, content, at) {
+            Ok(end) => at = end,
+            Err(problem) => return Some(problem),
+        }
     }
-    false
+    None
+}
+
+const SPACE: &[u8] = b"\0\t\n\x0c\r ";
+
+/// The next token of a content stream: a name, a number, an operator, "[", "]", "<<", ">>", "{", "}",
+/// "()" for a literal string and "<>" for a hex string. Comments do not give a token.
+fn next_token<'a>(content: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let delimiter = |byte: u8| b"()<>[]{}/%".contains(&byte);
+    let end = content.len();
+    loop {
+        let byte = *content.get(*at)?;
+        let start = *at;
+        *at += 1;
+        match byte {
+            _ if SPACE.contains(&byte) => {}
+            b'%' => {
+                let line = content[*at..]
+                    .iter()
+                    .position(|next| b"\r\n".contains(next));
+                *at = line.map_or(end, |line| *at + line);
+            }
+            b'(' => {
+                // Nested parentheses, and a backslash escapes the next byte.
+                let mut depth = 1;
+                while *at < end && depth > 0 {
+                    match content[*at] {
+                        b'\\' => *at += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    *at += 1;
+                }
+                return Some(b"()");
+            }
+            b'<' | b'>' if content.get(*at) == Some(&byte) => {
+                *at += 1;
+                return Some(&content[start..*at]);
+            }
+            b'<' => {
+                let close = content[*at..].iter().position(|next| *next == b'>');
+                *at = close.map_or(end, |close| *at + close + 1);
+                return Some(b"<>");
+            }
+            _ if byte == b'/' || !delimiter(byte) => {
+                while *at < end && !SPACE.contains(&content[*at]) && !delimiter(content[*at]) {
+                    *at += 1;
+                }
+                return Some(&content[start..*at]);
+            }
+            _ => return Some(&content[start..*at]),
+        }
+    }
+}
+
+/// The end of the data of an inline image, if it is certain. `at` is the place after "ID".
+/// None: a JPEG or JPEG 2000 image, or an end that only a decoder can find (for example Flate without /L).
+fn image_end(
+    dictionary: &[&[u8]],
+    content: &[u8],
+    at: usize,
+) -> std::result::Result<usize, Problem> {
+    let filters = filters(dictionary);
+    let jpeg = [&b"/DCT"[..], b"/DCTDecode", b"/JPX", b"/JPXDecode"];
+    if filters.iter().any(|filter| jpeg.contains(filter)) {
+        return Err(Problem::Jpeg);
+    }
+    data_end(dictionary, &filters, content, at).ok_or(Problem::Boundary)
+}
+
+fn filters<'a>(dictionary: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let key = dictionary
+        .iter()
+        .position(|token| matches!(*token, b"/F" | b"/Filter"));
+    let Some(key) = key else {
+        return Vec::new();
+    };
+    let value = &dictionary[key + 1..];
+    match value.first().copied() {
+        Some([b'[']) => value[1..]
+            .iter()
+            .take_while(|token| **token != b"]")
+            .copied()
+            .collect(),
+        Some(name) if name.starts_with(b"/") => vec![name],
+        _ => Vec::new(),
+    }
+}
+
+/// The end of the data, if it is certain.
+fn data_end(dictionary: &[&[u8]], filters: &[&[u8]], content: &[u8], at: usize) -> Option<usize> {
+    // The entries: a key, then one value, or a list or a dictionary.
+    let mut entries: Vec<(&[u8], Vec<&[u8]>)> = Vec::new();
+    let mut tokens = dictionary.iter();
+    while let Some(key) = tokens.next() {
+        let mut value = Vec::new();
+        let mut depth = 0_i32;
+        for token in tokens.by_ref() {
+            value.push(*token);
+            depth += match *token {
+                b"[" | b"<<" => 1,
+                b"]" | b">>" => -1,
+                _ => 0,
+            };
+            if depth <= 0 {
+                break;
+            }
+        }
+        entries.push((key, value));
+    }
+    let get = |keys: [&[u8]; 2]| {
+        let found = entries.iter().find(|(key, _)| keys.contains(key));
+        found.map_or(&[][..], |(_, value)| &value[..])
+    };
+    let number = |keys: [&[u8]; 2]| match get(keys) {
+        [value] => std::str::from_utf8(value).ok()?.parse::<usize>().ok(),
+        _ => None,
+    };
+    // One space follows "ID". Then the data starts.
+    let start = at + usize::from(SPACE.contains(content.get(at)?));
+    let end = if let Some(length) = number([b"/L", b"/Length"]) {
+        start.checked_add(length)?
+    } else {
+        match filters.first().copied() {
+            Some(b"/AHx" | b"/ASCIIHexDecode") => {
+                start + content[start..].iter().position(|byte| *byte == b'>')? + 1
+            }
+            Some(b"/A85" | b"/ASCII85Decode") => {
+                start + content[start..].windows(2).position(|pair| pair == b"~>")? + 2
+            }
+            Some(b"/Fl" | b"/FlateDecode") => start + zlib_length(&content[start..])?,
+            Some(_) => return None,
+            None => {
+                let mask = get([b"/IM", b"/ImageMask"]) == [b"true"];
+                let (bits, components) = if mask {
+                    (1, 1)
+                } else {
+                    let components = match get([b"/CS", b"/ColorSpace"]) {
+                        [b"/G" | b"/DeviceGray"] => 1,
+                        [b"/RGB" | b"/DeviceRGB"] => 3,
+                        [b"/CMYK" | b"/DeviceCMYK"] => 4,
+                        [b"[", b"/I" | b"/Indexed", ..] => 1,
+                        _ => return None,
+                    };
+                    (number([b"/BPC", b"/BitsPerComponent"])?, components)
+                };
+                let (width, height) = (number([b"/W", b"/Width"])?, number([b"/H", b"/Height"])?);
+                let row = width
+                    .checked_mul(bits)?
+                    .checked_mul(components)?
+                    .div_ceil(8);
+                start.checked_add(row.checked_mul(height)?)?
+            }
+        }
+    };
+    (end <= content.len()).then_some(end)
+}
+
+/// The length of a zlib stream: the decoder stops at its end. None: damaged data, or more than 256 MB of pixels.
+fn zlib_length(data: &[u8]) -> Option<usize> {
+    let mut decoder = flate2::Decompress::new(true);
+    let mut output = vec![0; 64 * 1024];
+    loop {
+        let (read, written) = (decoder.total_in(), decoder.total_out());
+        let status = decoder
+            .decompress(
+                &data[read as usize..],
+                &mut output,
+                flate2::FlushDecompress::None,
+            )
+            .ok()?;
+        match status {
+            flate2::Status::StreamEnd => return usize::try_from(decoder.total_in()).ok(),
+            _ if decoder.total_out() > 256 << 20 => return None,
+            // No progress: the data ends before the end of the stream.
+            _ if (decoder.total_in(), decoder.total_out()) == (read, written) => return None,
+            _ => {}
+        }
+    }
 }
 
 /// JPEG 2000 without the boxes of metadata (XML, UUID, UUID lists, labels and associations)
@@ -543,6 +695,65 @@ fn the_orientation_stays_and_an_incomplete_file_fails() {
         b"BT (x (y) z) Tj ET % note\nBI /W 1 /F /JPX ID \x00 EI"
     ));
     assert!(!jpeg_inline(
-        b"q BI /W 1 /H 1 /CS /G ID \x80 EI Q BT (BIG /DCT text ID) Tj ET"
+        b"q BI /W 1 /H 1 /CS /G /BPC 8 ID \x80 EI Q BT (BIG /DCT text ID) Tj ET"
     ));
+    // The pixels of an image without a filter can contain " EI (". The length of the data is exact,
+    // so the JPEG image after it stops the job.
+    let tricky = b"q BI /W 8 /H 1 /CS /G /BPC 8 ID \x00\x20\x45\x49\x20\x28\x01\x02 EI Q ";
+    assert!(!jpeg_inline(tricky));
+    let jpeg_after = [
+        &tricky[..],
+        b"q BI /W 1 /H 1 /CS /RGB /BPC 8 /F /DCT ID \xFF\xD8\xFF\xE1 EI Q",
+    ]
+    .concat();
+    assert!(jpeg_inline(&jpeg_after));
+    // Rows round up to whole bytes. An image mask has 1 bit for each pixel.
+    assert!(!jpeg_inline(
+        b"BI /W 9 /H 2 /IM true ID \x45\x49\x20\x28 EI BI /W 1 /H 1 /CS /G /BPC 8 ID x EI"
+    ));
+    assert!(!jpeg_inline(
+        b"BI /W 2 /H 1 /CS [/I /RGB 1 <00FF00 0000FF>] /BPC 8 ID \x01\x00 EI"
+    ));
+    // ASCIIHex and ASCII85 data end at their own markers. A length (PDF 2.0) is exact for each filter.
+    assert!(!jpeg_inline(
+        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID 20 E0> EI"
+    ));
+    assert!(!jpeg_inline(
+        b"BI /W 2 /H 1 /CS /G /BPC 8 /F [/A85 /Fl] ID 9jqo^~> EI"
+    ));
+    assert!(!jpeg_inline(
+        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl /L 3 ID \x20EI EI"
+    ));
+    // The end is not certain: the job stops.
+    for unknown in [
+        &b"BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID xy EI"[..],
+        b"BI /W 2 /H 1 /CS /CS0 /BPC 8 ID xy EI",
+        b"BI /W 2 /H 1 /CS /G ID xy EI",
+        b"BI /W 2 /H 1 /CS /G /BPC 8 ID x",
+        b"BI /W 2 /H 1 /CS /G /BPC 8",
+        b"BI /W 99999999999 /H 99999999999 /CS /G /BPC 8 ID xy EI",
+    ] {
+        assert!(jpeg_inline(unknown), "{}", String::from_utf8_lossy(unknown));
+    }
+    // Flate data has an exact end: the end of the zlib stream, also with " EI (" in the data.
+    use std::io::Write;
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    zlib.write_all(b"\x00\x20\x45\x49\x20\x28\x01\x02").unwrap();
+    let flate = [
+        &b"q BI /W 8 /H 1 /CS /G /BPC 8 /F /Fl ID "[..],
+        &zlib.finish().unwrap(),
+        b" EI Q ",
+    ]
+    .concat();
+    assert_eq!(inline_problem(&flate), None);
+    let jpeg_after = [&flate[..], b"BI /W 1 /H 1 /F /DCT ID \xFF\xD8 EI"].concat();
+    assert_eq!(inline_problem(&jpeg_after), Some(Problem::Jpeg));
+    // Damaged Flate data, LZW and RunLength: the end is not certain.
+    for unknown in [
+        &b"BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID xy EI"[..],
+        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /LZW ID xy EI",
+        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /RL ID xy EI",
+    ] {
+        assert_eq!(inline_problem(unknown), Some(Problem::Boundary));
+    }
 }
