@@ -26,6 +26,7 @@ jobs:
       # OSV-Scanner reads the lockfiles of many languages. It also finds known malicious packages.
       # To update it, change the version and the SHA-256 together (osv-scanner_SHA256SUMS of the release).
       # Use a release that is 7 days old or more, as the Dependabot cooldown does.
+      # osv-scanner.toml lists the known advisories that the user accepted, each with a reason and an end date.
       - name: OSV-Scanner
         env:
           OSV_VERSION: v2.7.0
@@ -34,7 +35,7 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/$OSV_VERSION/osv-scanner_linux_amd64"
           echo "$OSV_SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/osv-scanner"
-          "$RUNNER_TEMP/osv-scanner" scan source --recursive --allow-no-lockfiles .
+          "$RUNNER_TEMP/osv-scanner" scan source --config=osv-scanner.toml --recursive --allow-no-lockfiles .
 
       # Run also when OSV-Scanner found vulnerabilities, so that the log shows the two results.
       - id: pnpm
