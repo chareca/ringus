@@ -1,6 +1,7 @@
 import { h, icon } from "./dom";
 import { t } from "./i18n";
 import { arrangement, formatPages, parsePages, togglePage, type Page } from "./pages";
+import { sortable } from "./sortable";
 
 type Grid = {
   count: number;
@@ -101,54 +102,11 @@ export function pageGrid({ count, arrange, all, value, preview, change }: Grid) 
     update();
   }
 
-  // Only the current card is in the Tab order. The arrow keys go to the other cards.
-  function current(card: Element) {
-    for (const button of list.querySelectorAll("button")) button.tabIndex = card.contains(button) ? 0 : -1;
-  }
-  list.addEventListener("focusin", (event) => current((event.target as Element).closest(".page")!));
-  list.onkeydown = (event) => {
-    const columns = getComputedStyle(list).gridTemplateColumns.split(" ").length;
-    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns, Home: -count, End: count }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const all = [...list.children];
-    const card = (event.target as Element).closest(".page")!;
-    const next = all[Math.max(0, Math.min(count - 1, all.indexOf(card) + step))]!;
-    const index = [...card.querySelectorAll("button")].indexOf(event.target as HTMLButtonElement);
-    next.querySelectorAll("button")[index]!.focus();
-  };
-
-  // Pointer events, because HTML drag and drop does not work in the Tauri window on Windows.
-  let drag: { card: HTMLElement; x: number; y: number; active: boolean } | undefined;
-  if (arrange) {
-    list.onpointerdown = (event) => {
-      const card = (event.target as Element).closest<HTMLElement>(".thumb")?.parentElement;
-      drag = card && event.button === 0 && event.pointerType !== "touch" ? { card, x: event.clientX, y: event.clientY, active: false } : undefined;
-    };
-    list.onpointermove = (event) => {
-      if (!drag || (!drag.active && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 6)) return;
-      if (!drag.active) list.setPointerCapture(event.pointerId);
-      drag.active = true;
-      drag.card.classList.add("dragged");
-      const over = document.elementFromPoint(event.clientX, event.clientY)?.closest(".page");
-      if (!over || over === drag.card || !list.contains(over)) return;
-      const after = drag.card.compareDocumentPosition(over) & Node.DOCUMENT_POSITION_FOLLOWING;
-      over[after ? "after" : "before"](drag.card);
-    };
-    list.onpointerup = list.onpointercancel = () => {
-      if (!drag?.active) return (drag = undefined);
-      drag.card.classList.remove("dragged");
-      moved(drag.card);
-      // The click event comes after this event. Its handler clears the drag.
-      setTimeout(() => (drag = undefined));
-    };
-    list.addEventListener("click", (event) => drag?.active && event.stopPropagation(), true);
-  }
+  sortable(list, ".page", arrange && moved);
 
   if (arrange) {
     for (const card of cards.values()) card.draw();
     update();
   } else read(value);
-  current(list.firstElementChild!);
   return { el: h("div", { className: "pages" }, status, list), read };
 }

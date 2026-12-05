@@ -3283,17 +3283,20 @@ dependencies = [
 name = "ringus"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "getrandom 0.4.3",
  "lopdf",
  "mupdf",
  "serde",
  "serde_json",
+ "stringprep",
  "sys-locale",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "unicode-normalization",
 ]
 
 [[package]]

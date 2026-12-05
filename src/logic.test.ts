@@ -3,7 +3,11 @@ import cargo from "../src-tauri/Cargo.toml?raw";
 import { version } from "../package.json";
 import en from "./en.json";
 import es from "./es.json";
-import { tools } from "./mock";
+import cases from "./command-cases.json";
+import { commandOf, freeCommand, validCommand } from "./commands";
+import type { Ring } from "./contract";
+import { nextTools, tools } from "./mock";
+import { badStep, chain, move, secrets, shown } from "./rings";
 import { arrangement, formatPages, parsePages, togglePage } from "./pages";
 import { createFire } from "./fire";
 import { shorten } from "./dom";
@@ -73,4 +77,85 @@ test("the two languages have the same texts, also for each tool and option", () 
       for (const choice of option.choices ?? []) expect(es).toHaveProperty([`choice.${option.id}.${choice}`]);
     }
   }
+});
+
+const ring = (id: string, ...steps: string[]): Ring => ({ id, name: id, command: id, steps: steps.map((tool) => ({ tool, options: {} })) });
+
+test("a ring step that cannot follow the steps before it is the bad step", async () => {
+  const next = async (before: string[]) => nextTools([], before) ?? [];
+  expect(await badStep(ring("a", "merge", "compress", "protect").steps, next)).toBe(-1);
+  expect(await badStep(ring("b", "protect", "compress").steps, next)).toBe(1);
+  expect(await badStep(ring("c", "compress", "unlock").steps, next)).toBe(1);
+});
+
+test("the mock: next_tools follows the files of each step", () => {
+  expect(nextTools(["/a.pdf"], [])).not.toContain("merge");
+  expect(nextTools(["/a.jpg", "/b.jpg"], ["image_to_pdf"])).toContain("compress");
+  expect(nextTools(["/a.pdf"], ["to_markdown"])).toEqual([]);
+  // Clean keeps the kind: a photo stays a photo, so compress cannot follow.
+  expect(nextTools(["/a.jpg"], ["clean"])).not.toContain("compress");
+  expect(nextTools(["/a.pdf"], ["clean"])).toContain("compress");
+});
+
+test("the mock: the order rules of Rust", () => {
+  // Each tool one time, no undo of the previous step, unlock only first, protect only last, a maximum of 10 steps.
+  expect(nextTools([], ["compress"])).not.toContain("compress");
+  expect(nextTools([], ["compress", "clean"])).not.toContain("compress");
+  expect(nextTools([], ["image_to_pdf"])).not.toContain("pdf_to_image");
+  expect(nextTools([], ["pdf_to_image"])).not.toContain("image_to_pdf");
+  expect(nextTools([], ["compress"])).not.toContain("unlock");
+  expect(nextTools([], ["protect"])).toEqual([]);
+  // An order that Rust rejects: null, the command rejects it with invalid_option.
+  expect(nextTools([], ["protect", "compress"])).toBeNull();
+  expect(nextTools([], ["compress", "compress"])).toBeNull();
+  expect(nextTools(["/a.jpg"], ["compress"])).toBeNull();
+  const ten = ["merge", "compress", "clean", "rotate", "repair", "split", "remove", "extract", "organize", "pdf_to_image"];
+  expect(nextTools([], ten)).toEqual([]);
+});
+
+test("a prefix that next_tools rejects permits no tools: its next step is the bad step", async () => {
+  const next = async (before: string[]) => nextTools([], before) ?? Promise.reject("invalid_option");
+  expect(await badStep(ring("a", "protect", "compress", "clean").steps, next)).toBe(1);
+  await expect(badStep(ring("b", "clean").steps, () => Promise.reject("internal"))).rejects.toBe("internal");
+});
+
+test("a ring asks for its passwords, and each step gets only its own", () => {
+  const secret = { id: "secret", name: "S", command: "s", steps: [{ tool: "clean", options: {} }, { tool: "protect", options: {} }] };
+  expect(secrets(secret, tools).map((option) => option.id)).toEqual(["new_password"]);
+  expect(chain(secret, tools, { new_password: "x" })).toEqual({ first: { tool: "clean", options: {} }, rest: [{ tool: "protect", options: { new_password: "x" } }], joins: false });
+});
+
+test("a ring joins the files if one of its steps joins: if not, each file runs alone", () => {
+  expect(chain(ring("a", "clean", "compress"), tools, {}).joins).toBe(false);
+  expect(chain(ring("b", "compress", "merge"), tools, {}).joins).toBe(true);
+});
+
+test("My Rings shows 3 rings, the rings that fit first, and all of them on request", () => {
+  const list = ["a", "b", "c", "d", "e"].map((id) => ring(id));
+  const active = (one: Ring) => ["d", "e"].includes(one.id);
+  expect(shown(list, active, false).map((one) => one.id)).toEqual(["d", "e", "a"]);
+  expect(shown(list, active, true)).toHaveLength(5);
+  expect(move(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
+});
+
+test("Split keeps its page list only in 'ranges' mode, also in a ring", () => {
+  const split = (options: Record<string, string>) => ({ id: "s", name: "S", command: "s", steps: [{ tool: "split", options }] });
+  expect(chain(split({ mode: "each", pages: "2" }), tools, {}).first.options).toEqual({ mode: "each" });
+  expect(chain(split({ pages: "2" }), tools, {}).first.options).toEqual({});
+  expect(chain(split({ mode: "ranges", pages: "2" }), tools, {}).first.options).toEqual({ mode: "ranges", pages: "2" });
+});
+
+test("the command name of a ring follows the shared cases of Rust and TypeScript", () => {
+  for (const [name, command] of cases.fromName) expect(commandOf(name!)).toBe(command);
+  for (const command of cases.valid) expect(validCommand(command)).toBe(true);
+  for (const command of cases.invalid) expect(validCommand(command)).toBe(false);
+});
+
+test("a derived command that is in use gets a suffix, as in Rust", () => {
+  expect(freeCommand("A B", new Set())).toBe("a-b");
+  expect(freeCommand("A-B", new Set(["a-b"]))).toBe("a-b-2");
+  expect(freeCommand("A B", new Set(["a-b", "a-b-2"]))).toBe("a-b-3");
+  expect(freeCommand("日本", new Set())).toBe("ring");
+  const long = "a".repeat(40);
+  expect(freeCommand(long, new Set([long]))).toBe(`${"a".repeat(38)}-2`);
 });

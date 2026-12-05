@@ -172,10 +172,15 @@ for (const [width, height] of [[1000, 730], [1100, 720], [1400, 900], [800, 600]
       expect(Math.abs(box.y + box.height / 2 - height / 2)).toBeLessThanOrEqual(2);
       expect(box.y).toBeGreaterThan(50);
     }
+    await expect(page.locator(".right .my-rings")).toBeVisible();
   });
 }
 
 // Regression tests
+
+/** A message of the mock in the console: an observable end of a slow call. */
+const logged = (page: Page, start: string, part = "") =>
+  page.waitForEvent("console", (message) => message.text().startsWith(start) && message.text().includes(part));
 
 /** The calls of set_busy. The mock writes them to the console. */
 function busyCalls(page: Page) {
@@ -204,10 +209,11 @@ test("the window is busy from the first file to the last file", async ({ page })
 test("a late page count does not change the options of a different tool", async ({ page }) => {
   await page.goto("/");
   await choose(page, "hojas.pdf");
+  const counted = logged(page, "page_count", "hojas.pdf");
   await page.getByRole("button", { name: "Ordenar páginas" }).click();
   await page.getByRole("button", { name: "Volver" }).click();
   await page.locator(".pick", { hasText: "Comprimir PDF" }).click();
-  await page.waitForTimeout(900);
+  await counted;
   await page.locator("form .cta").click();
   await expect(page.getByRole("heading", { name: "Listo", exact: true })).toBeVisible();
 });
@@ -236,7 +242,7 @@ for (const path of ["/", "/mini.html"]) {
       await drag(page, "drop", "tarde.pdf");
       await page.locator(".tools .cta").click();
     }
-    await page.waitForTimeout(1000);
+    await expect(page.getByText("Llegaron archivos nuevos")).toBeVisible(); // The late inspection ended.
     await expect(page.getByRole("progressbar")).toBeVisible();
     await page.getByRole("button", { name: "Cancelar" }).click();
     await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
@@ -249,11 +255,12 @@ for (const path of ["/", "/mini.html"]) {
     if (path === "/") await page.locator(".drop .cta").click();
     const start = page.locator(path === "/" ? "form .cta" : ".tools .cta");
     await expect(start).toBeVisible();
+    const inspected = logged(page, "inspected", "tarde.pdf");
     await drag(page, "drop", "tarde.pdf");
     await start.click();
     const result = page.getByRole("heading", { name: "No se pudo" });
     await expect(result).toBeVisible();
-    await page.waitForTimeout(1000);
+    await inspected;
     await expect(result).toBeVisible();
     await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
     await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
@@ -335,9 +342,10 @@ test("two handoffs and a drop during a task are all kept", async ({ page, contex
 test("a late page count does not ask for a password on a different screen", async ({ page }) => {
   await page.goto("/");
   await choose(page, "hojas-protegido.pdf");
+  const counted = logged(page, "page_count", "hojas-protegido.pdf");
   await page.getByRole("button", { name: "Ordenar páginas" }).click();
   await page.getByRole("button", { name: "Volver" }).click();
-  await page.waitForTimeout(900);
+  await counted;
   await expect(page.locator("dialog")).toHaveCount(0);
 });
 
@@ -365,7 +373,7 @@ test("a new order of the files stays when a late inspection ends", async ({ page
   await choose(page, "a.pdf", "b.pdf");
   await page.locator(".drop .cta").click();
   await drag(page, "drop", "tarde.pdf");
-  await page.getByRole("button", { name: "Subir b.pdf" }).click();
+  await page.getByRole("button", { name: "Mover b.pdf antes" }).click();
   await expect(page.locator(".files .name")).toHaveText(["b.pdf", "a.pdf", "tarde.pdf"]);
 });
 
@@ -394,10 +402,11 @@ test("an inspection from a result does not replace the result of a retry", async
   await choose(page, "lectura.pdf");
   await page.locator(".drop .cta").click();
   await page.locator("form .cta").click();
+  const inspected = logged(page, "inspected", "tarde.pdf");
   await drag(page, "drop", "tarde.pdf");
   await page.getByRole("button", { name: "Guardar en otra carpeta" }).click();
   await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
-  await page.waitForTimeout(1000);
+  await inspected;
   await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
   await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
   await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
@@ -447,8 +456,7 @@ test("the mini window keeps the files that arrive during a handoff", async ({ pa
   await choose(page, "tarde.pdf");
   await page.getByRole("button", { name: "Extraer páginas" }).click();
   await drag(page, "drop", "b.pdf");
-  await page.waitForTimeout(1000);
-  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
+  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible(); // After the handoff.
 });
 
 test("the mini window sends only the failed files to the main window", async ({ page }) => {
@@ -522,4 +530,540 @@ test("more than 1000 files: the first ones open, and the others wait", async ({ 
   await expect(page.locator("#notice")).toContainText("hasta 1000 archivos");
   await page.getByRole("button", { name: "Quitar archivos" }).click();
   await expect(page.locator(".drop")).toContainText("200 PDF");
+});
+
+// My Rings
+
+/** Saves a screenshot for the review, at the two design sizes. */
+async function shots(page: Page, name: string) {
+  for (const [width, height] of [[1100, 720], [800, 600]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.screenshot({ path: `.review-shots/${name}-${width}x${height}.png` });
+  }
+  await page.setViewportSize({ width: 1100, height: 720 });
+}
+
+const rings = (page: Page) => page.locator(".my-rings");
+
+test("My Rings: exactly 3 rings have no 'Ver más'", async ({ page, axe }) => {
+  await page.addInitScript(() => {
+    const ring = (id: string) => ({ id, name: `Anillo ${id}`, steps: [{ tool: "compress", options: { level: "medium" } }] });
+    localStorage.setItem("rings", JSON.stringify(["a", "b", "c"].map(ring)));
+  });
+  await page.goto("/");
+  await expect(rings(page).locator(".pick")).toHaveText(["Anillo a", "Anillo b", "Anillo c"]);
+  await expect(rings(page).getByRole("button", { name: /Ver más/ })).toHaveCount(0);
+  await expect(rings(page).getByRole("button", { name: "Nuevo ring" })).toBeVisible();
+  await axe();
+});
+
+test("My Rings: 3 of 4 rings, 'Ver más' shows all, and with files only the rings that fit", async ({ page, axe }) => {
+  await page.goto("/");
+  await expect(rings(page).getByRole("heading", { name: "My Rings" })).toBeVisible();
+  await expect(rings(page).locator(".pick")).toHaveCount(3);
+  const more = rings(page).getByRole("button", { name: "Ver más (1)" });
+  await more.click();
+  await expect(rings(page).locator(".pick")).toHaveCount(4);
+  await expect(rings(page).getByRole("button", { name: "Ver menos" })).toBeFocused();
+  await expect(rings(page).getByRole("button", { name: "Ver menos" })).toHaveAttribute("aria-expanded", "true");
+  await axe();
+
+  await choose(page, "a.pdf");
+  await expect(rings(page).locator(".pick:enabled")).toHaveText(["Compartir sin rastros", "Confidencial"]);
+  await expect(rings(page).getByRole("button", { name: "Listo para mandar" })).toBeDisabled();
+  await rings(page).getByRole("button", { name: "Ver menos" }).click();
+  await expect(rings(page).locator(".pick")).toHaveText(["Compartir sin rastros", "Confidencial", "Listo para mandar"]);
+  await axe();
+  await shots(page, "home-rings");
+});
+
+test("make, edit and delete a ring", async ({ page, axe }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Nuevo ring" }).click();
+  await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeFocused();
+  await axe();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.getByText("Poné un nombre.")).toBeVisible();
+  await expect(page.getByLabel("Nombre", { exact: true })).toBeFocused();
+  await page.getByLabel("Nombre", { exact: true }).fill("Facturas");
+
+  const add = async (tool: string) => {
+    await page.getByLabel("Agregar un paso").selectOption({ label: tool });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  };
+  await add("Comprimir PDF");
+  await page.getByRole("radio", { name: "Fuerte, archivo más chico" }).check();
+  await add("Proteger PDF");
+  await expect(page.getByText("Contraseña nueva: te la pedimos")).toBeVisible();
+  await expect(page.getByLabel("Agregar un paso")).toBeHidden();
+  await expect(page.getByText("Después de Proteger PDF no puede ir otro paso.")).toBeVisible();
+  await axe();
+  await shots(page, "editor");
+
+  // Protect first: the next step cannot follow it.
+  await page.getByRole("button", { name: "Subir el paso 2, Proteger PDF" }).click();
+  await expect(page.getByRole("button", { name: "Subir el paso 2, Comprimir PDF" })).toBeVisible();
+  // Rust rejects this order in next_tools: the editor marks the step and explains why no step can be added.
+  await expect(page.getByText("Este paso no puede ir acá.")).toBeVisible();
+  await expect(page.locator("#add-step-hint")).toHaveText("Hay un paso en un lugar que no sirve.");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.getByText("Este paso no puede ir acá.")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("Hay un paso en un lugar que no sirve.");
+  await page.getByRole("button", { name: "Bajar el paso 1, Proteger PDF" }).click();
+  await expect(page.getByRole("radio", { name: "Fuerte, archivo más chico" })).toBeChecked();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «Facturas».");
+  await rings(page).getByRole("button", { name: "Ver más (2)" }).click();
+
+  await rings(page).getByRole("button", { name: "Facturas" }).click();
+  await expect(page.getByText("Comprimir PDF → Proteger PDF")).toBeVisible();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Editar ring" })).toBeVisible();
+  await page.getByLabel("Nombre", { exact: true }).fill("Facturas del mes");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Facturas del mes", level: 1 })).toBeVisible();
+
+  // A preset can change too.
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  await expect(page.getByRole("dialog", { name: "¿Borrar «Confidencial»?" })).toBeVisible();
+  await axe();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Borrar", exact: true }).click();
+  await expect(page.locator("#notice")).toHaveText("Borraste «Confidencial».");
+  await expect(rings(page).getByRole("button", { name: "Confidencial" })).toHaveCount(0);
+});
+
+test("run a ring: the app asks for the passwords at the start, and shows only the final files", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "lento.pdf");
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await expect(page.getByText("Quitar metadatos → Proteger PDF")).toBeVisible();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByText("Escribí una contraseña.")).toBeVisible();
+  await axe();
+  await page.getByLabel("Contraseña nueva").fill("secreta");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("progressbar", { name: "Confidencial" })).toBeVisible();
+  await axe();
+  await shots(page, "ring-running");
+  // The slow file is only for the progress: a quick file gives the result.
+  await page.getByRole("button", { name: "Cancelar" }).click();
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await choose(page, "a.pdf");
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await page.getByLabel("Contraseña nueva").fill("secreta");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await expect(page.locator(".outcome li")).toHaveText(["a-protect.pdf"]);
+
+  // A locked input: its password is a field of the form.
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await choose(page, "protegido.pdf", "b.pdf");
+  await rings(page).getByRole("button", { name: "Ver más (1)" }).click();
+  await rings(page).getByRole("button", { name: "Listo para mandar" }).click();
+  await page.getByLabel("Contraseña de protegido.pdf").fill("1234");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-compress.pdf"]);
+  await expect(page.locator("dialog")).toHaveCount(0);
+  await axe();
+
+  // A chain without a ring: the new file goes to the home screen.
+  await page.getByRole("button", { name: "Seguir con otra herramienta" }).click();
+  await expect(page.locator(".drop")).toContainText("protegido-compress.pdf");
+});
+
+test("the mini window: a ring without a password runs there, a ring with a password opens the main window", async ({ page, axe }) => {
+  await page.setViewportSize({ width: 360, height: 440 });
+  await page.goto("/mini.html");
+  await drag(page, "drop", "a.pdf");
+  await expect(page.getByRole("heading", { name: "My Rings" })).toBeVisible();
+  await axe();
+  await page.getByRole("button", { name: "Compartir sin rastros" }).click();
+  await expect(page.getByRole("button", { name: "Mostrar en la carpeta" })).toBeVisible();
+  await expect(page.locator(".drop")).toContainText("a-compress.pdf");
+
+  await page.getByRole("button", { name: "Otros archivos" }).click();
+  await drag(page, "drop", "a.pdf");
+  await page.getByRole("button", { name: "Confidencial" }).click();
+  await expect(page.getByRole("heading", { name: "Soltá tus archivos" })).toBeVisible();
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Confidencial", level: 1 })).toBeVisible();
+  await expect(page.getByLabel("Contraseña nueva")).toBeVisible();
+  await expect(page.locator(".files .name")).toHaveText(["a.pdf"]);
+});
+
+test("the mini window: the states of its actions are readable, the most probable first", async ({ page, axe }) => {
+  await page.setViewportSize({ width: 360, height: 440 });
+  const state = async (name: string, files: string[], noRings = false) => {
+    await page.evaluate((empty) => (empty ? localStorage.setItem("rings", "[]") : localStorage.removeItem("rings")), noRings);
+    await page.goto("/mini.html");
+    await drag(page, "drop", ...files);
+    await expect(page.locator(".tools button").first()).toBeVisible();
+    // One scroll area that starts with a complete row, and the files are still visible.
+    const list = (await page.locator(".tools").boundingBox())!;
+    const first = (await page.locator(".tools button").first().boundingBox())!;
+    expect(first.y).toBeGreaterThanOrEqual(list.y);
+    expect(list.y + list.height).toBeLessThanOrEqual(440);
+    const ring = (await page.locator("main canvas").boundingBox())!;
+    expect(list.y).toBeGreaterThanOrEqual(ring.y + ring.height);
+    expect(first.height).toBeGreaterThanOrEqual(44);
+    await expect(page.getByRole("button", { name: "Otros archivos" })).toBeInViewport();
+    await axe();
+    // The full ring burns, also in the small ring. The fire needs some frames to grow after the start of the page.
+    const lit = () => page.locator("main canvas").evaluate((canvas: HTMLCanvasElement) => {
+      const data = canvas.getContext("2d")!.getImageData(0, 0, 56, 56).data;
+      return data.filter((value, i) => i % 4 === 0 && value > 200 && data[i + 1]! > 100).length;
+    });
+    await expect.poll(lit).toBeGreaterThan(350);
+    await page.screenshot({ path: `.review-shots/mini-${name}-360x440.png` });
+  };
+
+  await page.goto("/mini.html");
+  await state("one-tool", ["informe.docx"]);
+  await expect(page.locator(".tools button")).toHaveText(["A Markdown"]);
+  await expect(page.locator("main")).not.toHaveClass("compact");
+
+  await state("many-tools", ["a.pdf"], true);
+  await expect(page.locator("main")).toHaveClass("compact");
+  await expect(page.getByRole("heading", { name: "My Rings" })).toHaveCount(0);
+
+  await state("tools-and-rings", ["a.pdf"]);
+  const names = await page.locator(".tools :is(button, h2)").allTextContents();
+  expect(names.slice(0, 6)).toEqual(["Comprimir PDF", "Dividir PDF", "Ordenar páginas", "My Rings", "Compartir sin rastros", "Confidencial"]);
+  expect(names[6]).toBe("Más herramientas");
+
+  await state("rings-only", ["soloring.pdf"]);
+  await expect(page.locator(".tools .cta")).toHaveText("Compartir sin rastros");
+});
+
+test("a ring runs each file alone: each locked file has its own password, and a damaged file stops only itself", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "protegido.pdf", "protegido2.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByLabel(/^Contraseña de/).fill("1234");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  // The second file has a different password: the app asks for it, one time.
+  await expect(page.getByText("Esa contraseña no abre")).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText("protegido2.pdf");
+  await axe();
+  await page.getByRole("dialog").getByLabel(/^Contraseña de/).fill("5678");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-compress.pdf", "protegido2-compress.pdf"]);
+
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await choose(page, "bien.pdf", "roto.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Listo, pero faltó algo" })).toBeVisible();
+  await expect(page.locator(".outcome li")).toHaveText(["bien-compress.pdf", "roto.pdf"]);
+  await axe();
+});
+
+test("two locked files with the same password: a ring asks for it one time", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "protegido.pdf", "otro-protegido.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await expect(page.getByLabel(/^Contraseña de/)).toHaveCount(1);
+  await page.getByLabel(/^Contraseña de/).fill("1234");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-compress.pdf", "otro-protegido-compress.pdf"]);
+  await expect(page.locator("dialog")).toHaveCount(0);
+});
+
+test("no text uses ligatures: in Pixelify Sans, \"fi\" looks like \"A\"", async ({ page }) => {
+  for (const path of ["/", "/mini.html"]) {
+    await page.goto(path);
+    await expect(page.locator(".drop")).toBeVisible();
+    const on = await page.evaluate(() => [...document.querySelectorAll("body *")].filter((el) => getComputedStyle(el).fontVariantLigatures !== "none").map((el) => el.tagName));
+    expect(on, path).toEqual([]);
+  }
+});
+
+// The files of a tool that joins them
+
+/** The inputs of each run, in their order. The mock writes them to the console. */
+function runs(page: Page) {
+  const calls: string[] = [];
+  page.on("console", (message) => message.text().startsWith("run ") && calls.push(message.text()));
+  return calls;
+}
+
+test("merge: the cards keep the order of a drag and of the keyboard, and run() gets that order", async ({ page, axe }) => {
+  const calls = runs(page);
+  await page.goto("/");
+  await choose(page, "a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf");
+  await page.locator(".drop .cta").click();
+  await expect(page.getByRole("heading", { name: "Unir PDF" })).toBeVisible();
+  const names = page.locator(".file-grid .name");
+  await expect(names).toHaveText(["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"]);
+  await expect(page.locator(".file-grid .number")).toHaveText(["1", "2", "3", "4", "5"]);
+  await expect(page.locator(".file-grid img")).toHaveCount(5);
+  await axe();
+
+  // The pointer: e.pdf goes to the start.
+  const target = (await page.locator(".file-grid .thumb").first().boundingBox())!;
+  await page.locator(".file-grid .thumb").nth(4).hover();
+  await page.mouse.down();
+  await page.mouse.move(target.x + 10, target.y + 20, { steps: 10 });
+  await page.mouse.up();
+  await expect(names).toHaveText(["e.pdf", "a.pdf", "b.pdf", "c.pdf", "d.pdf"]);
+  await expect(page.getByText("e.pdf ahora es el 1")).toBeVisible();
+
+  // The keyboard: the arrows go to the next card, Enter moves the file.
+  await page.getByRole("button", { name: "Mover a.pdf después" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("button", { name: "Mover b.pdf después" })).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Enter");
+  await expect(names).toHaveText(["e.pdf", "b.pdf", "a.pdf", "c.pdf", "d.pdf"]);
+  await expect(page.getByRole("button", { name: "Mover a.pdf después" })).toBeFocused();
+  await page.getByRole("button", { name: "Quitar c.pdf" }).click();
+  await expect(names).toHaveText(["e.pdf", "b.pdf", "a.pdf", "d.pdf"]);
+
+  await page.locator("form .cta").click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  expect(calls).toEqual(["run merge e.pdf b.pdf a.pdf d.pdf"]);
+});
+
+test("merge: a locked PDF shows a lock, a damaged file a neutral page, and an image its picture", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "protegido.pdf", "roto.pdf", "foto.jpg");
+  await page.locator(".pick", { hasText: "Unir PDF" }).click();
+  const card = (index: number) => page.locator(".file-grid .page").nth(index);
+  await expect(card(0).locator(".icon.lock")).toBeVisible();
+  await expect(card(1).locator(".blank")).toBeVisible();
+  await expect(card(2).locator("img")).toBeVisible();
+  await axe();
+});
+
+// macOS: the app keeps the area of the three window buttons free. The test is the same on each system.
+test.describe("on macOS", () => {
+test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" });
+// The buttons of macOS: the test sets the platform, so that CI on Linux checks the same layout.
+test.describe("macOS", () => {
+test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)" });
+for (const [width, height] of [[1100, 720], [1400, 900]] as const) {
+  test(`the tool screen and the ring editor are in the center of the window: ${width} x ${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await page.goto("/");
+    await choose(page, ...Array.from({ length: 5 }, (_, i) => `parte-${i + 1}.pdf`));
+    await page.locator(".drop .cta").click();
+    const centered = async () => {
+      const box = (await page.locator("#app").boundingBox())!;
+      expect(Math.abs(box.x - (width - box.x - box.width))).toBeLessThanOrEqual(1);
+      // The buttons of macOS: the back link is below them.
+      expect((await page.getByRole("button", { name: "Volver" }).boundingBox())!.y).toBeGreaterThanOrEqual(28);
+    };
+    await centered();
+    await expect(page.locator(".file-grid img")).toHaveCount(5);
+    await page.screenshot({ path: `.review-shots/merge-5-${width}x${height}.png` });
+    await page.getByRole("button", { name: "Agregar archivos" }).waitFor();
+    await drag(page, "drop", ...Array.from({ length: 7 }, (_, i) => `foto-${i + 1}.jpg`));
+    await expect(page.locator(".file-grid .page")).toHaveCount(12);
+    await expect(page.locator(".file-grid img").nth(6)).toBeVisible();
+    await page.screenshot({ path: `.review-shots/merge-12-${width}x${height}.png` });
+
+    await page.getByRole("button", { name: "Volver" }).click();
+    await page.getByRole("button", { name: "Nuevo ring" }).click();
+    await page.getByLabel("Agregar un paso").selectOption({ label: "Unir PDF" });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+    await centered();
+    await page.screenshot({ path: `.review-shots/editor-${width}x${height}.png` });
+  });
+}
+});
+});
+
+test("with files, a new ring that fits is active after the save, and the editor checks the name and keeps the focus", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "a.pdf");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  const name = page.getByLabel("Nombre", { exact: true });
+  await name.fill("confidencial");
+  await name.blur();
+  await expect(name).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByText("Ya tenés un ring con ese nombre.")).toBeVisible();
+  await name.fill("Comprimir fuerte");
+
+  const add = async (tool: string) => {
+    await page.getByLabel("Agregar un paso").selectOption({ label: tool });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  };
+  await add("Quitar metadatos");
+  await add("Comprimir PDF");
+  await add("Reparar PDF");
+  // A move keeps the focus on the moved step, at its new place.
+  await page.getByRole("button", { name: "Subir el paso 3, Reparar PDF" }).click();
+  await expect(page.getByRole("button", { name: "Subir el paso 2, Reparar PDF" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Bajar el paso 1, Reparar PDF" })).toBeFocused();
+  // A remove puts the focus on the next step.
+  await page.getByRole("button", { name: "Quitar el paso 1, Reparar PDF" }).click();
+  await expect(page.getByRole("button", { name: "Quitar el paso 1, Quitar metadatos" })).toBeFocused();
+
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await rings(page).getByRole("button", { name: "Ver más (2)" }).click();
+  await expect(rings(page).getByRole("button", { name: "Comprimir fuerte" })).toBeEnabled();
+  await rings(page).getByRole("button", { name: "Comprimir fuerte" }).click();
+  await expect(page.getByText("Este ring no sirve para estos archivos.")).toHaveCount(0);
+});
+
+test("a Split step in 'each page' mode never keeps a hidden page list", async ({ page }) => {
+  const calls = runs(page);
+  await page.addInitScript(() => {
+    if (localStorage.getItem("rings")) return;
+    // A ring of an older version: "each" mode with a page list.
+    localStorage.setItem("rings", JSON.stringify([{ id: "old", name: "Viejo", steps: [{ tool: "split", options: { mode: "each", pages: "2" } }] }]));
+  });
+  await page.goto("/");
+  await choose(page, "a.pdf");
+  await rings(page).getByRole("button", { name: "Viejo" }).click();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  expect(calls).toEqual(["run split a.pdf {\"mode\":\"each\"}"]);
+
+  // The editor: ranges with a page list, then back to each page.
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("Partes");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Dividir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await page.getByRole("radio", { name: "Las partes que elija" }).check();
+  await page.getByLabel("Páginas").fill("2");
+  await page.getByLabel("Páginas").blur();
+  await page.getByRole("radio", { name: "Un archivo por página" }).check();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «Partes».");
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!).find((ring: { name: string }) => ring.name === "Partes"));
+  expect(saved.steps).toEqual([{ tool: "split", options: { mode: "each" } }]);
+});
+
+test("a late save of a ring refreshes the rings, but does not close a newer editor", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("Otro");
+  await saved;
+  await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeVisible();
+  await expect(page.getByLabel("Nombre", { exact: true })).toHaveValue("Otro");
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await expect(rings(page).getByRole("button", { name: "tarde" })).toBeVisible();
+});
+
+test("file cards: the focus stays on an enabled button after a move to the edge", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "a.pdf", "b.pdf", "c.pdf");
+  await page.locator(".drop .cta").click();
+  await page.getByRole("button", { name: "Mover b.pdf después" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".file-grid .name")).toHaveText(["a.pdf", "c.pdf", "b.pdf"]);
+  await expect(page.getByRole("button", { name: "Mover b.pdf antes" })).toBeFocused();
+  // End goes to the last card. Its forward button is disabled, so another button gets the focus.
+  await page.getByRole("button", { name: "Mover a.pdf después" }).focus();
+  await page.keyboard.press("End");
+  await expect(page.getByRole("button", { name: "Mover b.pdf antes" })).toBeFocused();
+});
+
+test("file cards: a preview that failed one time is asked again", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "unavez.pdf", "b.pdf");
+  await page.locator(".drop .cta").click();
+  await expect(page.locator(".file-grid .page").first().locator(".blank")).toBeVisible();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.locator(".drop .cta").click();
+  await expect(page.locator(".file-grid .page").first().locator("img")).toBeVisible();
+});
+
+test("the command name of a ring follows the name until the user edits it", async ({ page, axe }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  const name = page.getByLabel("Nombre", { exact: true });
+  const command = page.getByLabel("Nombre en la terminal");
+  await name.fill("Año 2026: Facturas");
+  await expect(command).toHaveValue("ano-2026-facturas");
+  await expect(page.getByText("ringus ring ano-2026-facturas")).toBeVisible();
+  await axe();
+
+  await command.fill("Mal nombre");
+  await command.blur();
+  await expect(command).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByText("Usá minúsculas sin acentos")).toBeVisible();
+  await command.fill("listo-para-mandar");
+  await command.blur();
+  await expect(page.getByText("Otro ring ya usa ese nombre en la terminal.")).toBeVisible();
+  await command.fill("facturas");
+  await command.blur();
+  await expect(command).toHaveAttribute("aria-invalid", "false");
+  // Edited: a new name does not change it.
+  await name.fill("Facturas del mes");
+  await expect(command).toHaveValue("facturas");
+
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await expect(command).toHaveValue("facturas");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «Facturas del mes».");
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!).find((ring: { name: string }) => ring.name === "Facturas del mes"));
+  expect(saved.command).toBe("facturas");
+
+  // A saved ring keeps its command when the user changes its name: scripts can use it.
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await rings(page).getByRole("button", { name: "Confidencial" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await expect(command).toHaveValue("confidencial");
+  await name.fill("Secreto");
+  await expect(command).toHaveValue("confidencial");
+});
+
+test("a late save or delete of a ring shows the new list on the home screen, and the focus stays", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await expect(rings(page).getByRole("button", { name: "Ver más (1)" })).toBeVisible();
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).focus();
+  await saved;
+  await expect(rings(page).getByRole("button", { name: "Ver más (2)" })).toBeVisible();
+  await expect(rings(page).getByRole("button", { name: "Nuevo ring" })).toBeFocused();
+
+  await rings(page).getByRole("button", { name: "Ver más (2)" }).click();
+  await rings(page).getByRole("button", { name: "tarde" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  const deleted = logged(page, "delete_ring", "tarde");
+  await page.getByRole("dialog").getByRole("button", { name: "Borrar", exact: true }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await expect(page.getByRole("heading", { name: "Ringus" })).toBeVisible();
+  await deleted;
+  await expect(rings(page).getByRole("button", { name: "tarde" })).toHaveCount(0);
+});
+
+test("stored rings without a command get commands that differ", async ({ page }) => {
+  await page.addInitScript(() => {
+    const ring = (id: string, name: string) => ({ id, name, steps: [{ tool: "compress", options: {} }] });
+    if (!localStorage.getItem("rings")) localStorage.setItem("rings", JSON.stringify([ring("x", "A B"), ring("y", "A-B")]));
+  });
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "A-B" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await expect(page.getByLabel("Nombre en la terminal")).toHaveValue("a-b-2");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator("#notice")).toHaveText("Guardaste «A-B».");
 });
