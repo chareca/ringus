@@ -100,6 +100,7 @@ export type ErrorCode =
  * cancel({ id: string }): void
  * page_count({ path: string, password?: string }): number
  * preview({ path: string, page: number, password?: string }): ArrayBuffer   PNG, page from 1, 240 px wide
+ *   It also accepts an image (page 1 only), for the thumbnails of a file list.
  * open_main({ handoff: Handoff }): void       opens the main window, or shows it
  * set_busy({ busy: boolean, failed: boolean }): void
  *   The window calls it before the first file and after the last file of a task. If the user closes a busy window,
@@ -110,7 +111,8 @@ export type ErrorCode =
  *   The tools that can follow these steps for these files, the most probable first. steps [] gives Inspection.tools.
  *   paths [] (the ring editor): all the tools that the order rules permit after these steps.
  *   Rules: protect and restrict are only the last step, unlock is only the first step, to_markdown is only the last step.
- * list_rings(): Ring[]                        the saved rings. At the first start Rust saves the presets, and the user can change them.
+ *   A tool is at most one time in a chain. A step does not undo the previous step: image_to_pdf and pdf_to_image do not follow each other.
+ * list_rings(): Ring[]                        the saved rings, or the presets before the first change. The user can change and delete the presets.
  * save_ring({ ring: Ring }): Ring             a new ring has id "". Rust rejects a password option, an unknown tool or option, and an order that next_tools does not permit.
  * delete_ring({ id: string }): void
  *

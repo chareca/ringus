@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
     path::PathBuf,
     time::Duration,
 };
@@ -92,8 +92,17 @@ impl Jobs {
                 1 => "rings.damaged.json".to_owned(),
                 _ => format!("rings.damaged-{number}.json"),
             };
-            // A hard link fails if the name exists, so no earlier file is lost.
-            match fs::hard_link(self.file(), self.config_dir.join(name)) {
+            // A hard link and create_new fail if the name exists, so no earlier file is lost.
+            // Some disks have no hard links: then a copy.
+            let target = self.config_dir.join(name);
+            let result = fs::hard_link(self.file(), &target).or_else(|error| match error.kind() {
+                ErrorKind::AlreadyExists => Err(error),
+                _ => {
+                    let mut copy = File::create_new(&target)?;
+                    io::copy(&mut File::open(self.file())?, &mut copy).map(|_| ())
+                }
+            });
+            match result {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(_) => break,
@@ -116,16 +125,16 @@ impl Jobs {
     /// The rings, and true if the file is damaged. A file of a newer version of the app is an error:
     /// this version must not change it.
     fn load(&self) -> Result<(Vec<Ring>, bool), ErrorCode> {
-        let file = self.file();
-        let size = match fs::metadata(&file) {
-            Ok(file) => file.len(),
+        let mut data = Vec::new();
+        match File::open(self.file()) {
+            Ok(file) => file.take(MAX_FILE_BYTES + 1).read_to_end(&mut data),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok((presets(), false)),
             Err(_) => return Err(ErrorCode::CannotWrite),
-        };
-        let data = (size <= MAX_FILE_BYTES)
-            .then(|| fs::read(&file).ok())
-            .flatten()
-            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+        }
+        .map_err(|_| ErrorCode::CannotWrite)?;
+        let data = (data.len() as u64 <= MAX_FILE_BYTES)
+            .then(|| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .flatten();
         let version = data.as_ref().and_then(|data| data["version"].as_u64());
         if version.is_some_and(|version| version > VERSION.into()) {
             let failure = Failure::new(ErrorCode::UnsupportedFile, "rings of a newer version");
@@ -136,52 +145,62 @@ impl Jobs {
         let Some(saved) = saved.filter(|saved| saved.version == VERSION) else {
             return Ok((presets(), true));
         };
-        // A person can change the file. A ring that is not valid does not go to the app.
+        // A person can change the file. A ring that is not valid does not go to the app,
+        // and the next change keeps a backup of the file.
         let valid = |ring: &Ring| valid_id(&ring.id) && ring.check().is_ok();
-        let rings = saved.rings.into_iter().filter(valid);
-        Ok((rings.take(MAX_RINGS).collect(), false))
+        let all = saved.rings.len();
+        let rings: Vec<_> = saved
+            .rings
+            .into_iter()
+            .filter(valid)
+            .take(MAX_RINGS)
+            .collect();
+        let damaged = rings.len() != all;
+        Ok((rings, damaged))
     }
 }
 
 /// The presets, with names in the language of the system. Their IDs do not change until the first change.
 fn presets() -> Vec<Ring> {
-    {
-        let spanish = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("es"));
-        let names = if spanish {
-            [
-                "Listo para mandar",
-                "Fotos a PDF liviano",
-                "Compartir sin rastros",
-                "Confidencial",
-            ]
-        } else {
-            [
-                "Ready to send",
-                "Photos to a light PDF",
-                "Share without traces",
-                "Confidential",
-            ]
-        };
-        let steps = [
-            ["merge", "compress"],
-            ["image_to_pdf", "compress"],
-            ["clean", "compress"],
-            ["clean", "protect"],
-        ];
-        let rings = names.into_iter().zip(steps).enumerate();
-        rings
-            .map(|(number, (name, steps))| Ring {
-                id: format!("preset{}", number + 1),
-                name: name.into(),
-                steps: steps
-                    .map(|tool| Step {
-                        tool: tool.into(),
-                        options: HashMap::new(),
-                    })
-                    .into(),
-            })
-            .collect()
-    }
+    let spanish = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("es"));
+    let names = if spanish {
+        [
+            "Listo para mandar",
+            "Fotos a PDF liviano",
+            "Compartir sin rastros",
+            "Confidencial",
+        ]
+    } else {
+        [
+            "Ready to send",
+            "Photos to a light PDF",
+            "Share without traces",
+            "Confidential",
+        ]
+    };
+    let steps = [
+        ["merge", "compress"],
+        ["image_to_pdf", "compress"],
+        ["clean", "compress"],
+        ["clean", "protect"],
+    ];
+    // A light PDF: compress with the level high. The other steps use the defaults.
+    let rings = names.into_iter().zip(steps).enumerate();
+    rings
+        .map(|(number, (name, steps))| Ring {
+            id: format!("preset{}", number + 1),
+            name: name.into(),
+            steps: steps
+                .map(|tool| Step {
+                    tool: tool.into(),
+                    options: match (number, tool) {
+                        (1, "compress") => HashMap::from([("level".into(), "high".into())]),
+                        _ => HashMap::new(),
+                    },
+                })
+                .into(),
+        })
+        .collect()
 }
 
 impl Jobs {

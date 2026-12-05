@@ -146,11 +146,19 @@ fn answer(request: Request) -> Result<Value> {
             page,
             password,
         } => {
-            let (pdf, _) = open(&path, password.as_deref())?;
-            if !(1..=count(&pdf)?).contains(&page) {
+            // MuPDF shows an image as a document with one page, with the orientation of the photo.
+            let (image, pdf);
+            let document: &Document = if tools::kind(Path::new(&path)) == Kind::Image {
+                image = Document::open(&path).map_err(damaged)?;
+                &image
+            } else {
+                pdf = open(&path, password.as_deref())?.0;
+                &pdf
+            };
+            if !(1..=count(document)?).contains(&page) {
                 return Err(ErrorCode::InvalidOption.into());
             }
-            let page = pdf.load_page(page as i32 - 1)?;
+            let page = document.load_page(page as i32 - 1)?;
             let mut png = Vec::new();
             draw(&page, 240.0 / page.bounds()?.width())?.write_to(&mut png, ImageFormat::PNG)?;
             json!(png)

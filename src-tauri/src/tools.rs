@@ -347,7 +347,8 @@ pub fn next_tools(files: &[FileInfo], steps: &[impl AsRef<str>]) -> Option<Vec<&
     let tools = TOOLS
         .iter()
         .filter(|tool| after.iter().any(|files| files.fits(tool)));
-    let tools = tools.filter(|tool| steps.is_empty() || tool.id != "unlock");
+    let names: Vec<&str> = steps.iter().map(AsRef::as_ref).collect();
+    let tools = tools.filter(|tool| in_order(&[&names[..], &[tool.id]].concat()));
     let mut tools: Vec<_> = tools.map(|tool| tool.id).collect();
     // For a file with restrictions, unlock is possible, but it is not the most probable tool.
     if !files.iter().any(|file| file.locked)
@@ -365,13 +366,42 @@ pub fn ring_fits(files: &[FileInfo], ring: &Ring) -> bool {
     Files::of(files).after(&steps).is_some()
 }
 
-/// unlock is only the first step. protect, restrict and to_markdown are only the last step.
 fn in_order(steps: &[impl AsRef<str>]) -> bool {
-    let last = steps.len().saturating_sub(1);
-    steps.iter().enumerate().all(|(index, step)| {
-        let step = step.as_ref();
-        (index == 0 || step != "unlock") && (index == last || !LAST.contains(&step))
-    })
+    check_order(steps).is_ok()
+}
+
+/// The order rules of a chain. The error is a text for the command line.
+/// - unlock is only the first step. protect, restrict and to_markdown are only the last step.
+/// - A tool is at most one time in a chain.
+/// - A step does not undo the previous step: image_to_pdf and pdf_to_image do not follow each other.
+pub fn check_order(steps: &[impl AsRef<str>]) -> Result<(), String> {
+    if steps.len() > MAX_STEPS {
+        return Err(format!("A chain has a maximum of {MAX_STEPS} steps."));
+    }
+    let steps: Vec<&str> = steps.iter().map(AsRef::as_ref).collect();
+    for (index, step) in steps.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|index| steps[index]);
+        if index > 0 && *step == "unlock" {
+            return Err("unlock can only be the first step.".into());
+        }
+        if index + 1 < steps.len() && LAST.contains(step) {
+            return Err(format!("{step} can only be the last step."));
+        }
+        let undo = matches!(
+            (previous, *step),
+            (Some("image_to_pdf"), "pdf_to_image") | (Some("pdf_to_image"), "image_to_pdf")
+        );
+        if previous == Some(*step) || undo {
+            return Err(format!(
+                "{step} cannot follow {}.",
+                previous.unwrap_or_default()
+            ));
+        }
+        if steps[..index].contains(step) {
+            return Err(format!("{step} can be only one time in a chain."));
+        }
+    }
+    Ok(())
 }
 
 /// One file of a step of a chain.

@@ -141,12 +141,12 @@ fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
     Ok(())
 }
 
-/// JPEG 2000 without the boxes of metadata: XML, UUID, UUID lists, labels and associations.
-/// A codestream without boxes has no metadata box.
-/// ponytail: the comments (COM) of the codestream stay. They usually name the program.
+/// JPEG 2000 without the boxes of metadata (XML, UUID, UUID lists, labels and associations)
+/// and without the comments (COM) of the main header of the codestream.
+/// ponytail: a comment in the header of a tile part stays. Its removal changes the length of the tile part.
 pub fn jpx(data: &[u8]) -> Option<Vec<u8>> {
     if data.starts_with(&[0xFF, 0x4F]) {
-        return Some(data.to_vec());
+        return codestream(data);
     }
     if !data.starts_with(b"\0\0\0\x0CjP  ") {
         return None;
@@ -169,10 +169,50 @@ pub fn jpx(data: &[u8]) -> Option<Vec<u8>> {
         let part = data
             .get(at..end)
             .filter(|part| part.len() >= 8 + 8 * usize::from(size == 1))?;
-        if !matches!(kind, b"xml " | b"uuid" | b"uinf" | b"lbl " | b"asoc") {
+        if kind == b"jp2c" {
+            let header = if size == 1 { 16 } else { 8 };
+            let content = codestream(&part[header..])?;
+            match u32::try_from(content.len() + 8) {
+                Ok(size) => {
+                    clean.extend(size.to_be_bytes());
+                    clean.extend(b"jp2c");
+                }
+                Err(_) => {
+                    clean.extend(1_u32.to_be_bytes());
+                    clean.extend(b"jp2c");
+                    clean.extend((content.len() as u64 + 16).to_be_bytes());
+                }
+            }
+            clean.extend(content);
+        } else if !matches!(kind, b"xml " | b"uuid" | b"uinf" | b"lbl " | b"asoc") {
             clean.extend(part);
         }
         at = end;
+    }
+    Some(clean)
+}
+
+/// A codestream without the comments of its main header. The main header ends at the first tile part (SOT).
+/// Its segments contain no offsets, so the removal of a segment does not change the other data.
+fn codestream(data: &[u8]) -> Option<Vec<u8>> {
+    let mut clean = data
+        .get(..2)
+        .filter(|start| *start == [0xFF, 0x4F])?
+        .to_vec();
+    let mut at = 2;
+    while at < data.len() {
+        if data.get(at..at + 2)? == [0xFF, 0x90] {
+            clean.extend(&data[at..]);
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([*data.get(at + 2)?, *data.get(at + 3)?]));
+        let part = data
+            .get(at..at + 2 + length)
+            .filter(|_| length >= 2 && data[at] == 0xFF)?;
+        if part[1] != 0x64 {
+            clean.extend(part);
+        }
+        at += part.len();
     }
     Some(clean)
 }
@@ -368,12 +408,18 @@ fn the_orientation_stays_and_an_incomplete_file_fails() {
 
     let head = b"\0\0\0\x0CjP  \r\n\x87\n";
     let large = b"\0\0\0\x01xml \0\0\0\0\0\0\0\x11x";
-    let rest = b"\0\0\0\0jp2c\xFF\x4F";
+    let rest = b"\0\0\0\0jp2c\xFF\x4F\xFF\x64\0\x05\0\x01x\xFF\x90\xFF\x64";
+    let clean = b"\0\0\0\x0Ejp2c\xFF\x4F\xFF\x90\xFF\x64";
     assert_eq!(
         jpx(&[&head[..], large, rest].concat()).unwrap(),
-        [&head[..], rest].concat()
+        [&head[..], clean].concat()
     );
+    assert_eq!(jpx(b"\xFF\x4F\xFF\x64\0\x09"), None);
     assert_eq!(jpx(&[&head[..], &large[..15]].concat()), None);
     assert_eq!(jpx(&[&head[..], b"\0\0\0\x05xml "].concat()), None);
-    assert_eq!(jpx(b"\xFF\x4F\xFF\x51").unwrap(), b"\xFF\x4F\xFF\x51");
+    assert_eq!(
+        jpx(b"\xFF\x4F\xFF\x51\0\x02").unwrap(),
+        b"\xFF\x4F\xFF\x51\0\x02"
+    );
+    assert_eq!(jpx(b"\xFF\x4F\xFF\x51"), None);
 }

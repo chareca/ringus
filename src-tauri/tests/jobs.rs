@@ -953,9 +953,11 @@ fn every_path_and_password_is_examined() {
     let photo = image(&dir, "photo.png", 20);
     let folder = dir.to_str().unwrap().to_owned();
     let error = Err(ErrorCode::UnsupportedFile);
-    for wrong in ["tests/../Cargo.toml".into(), photo, folder] {
+    for wrong in ["tests/../Cargo.toml".into(), photo.clone(), folder] {
         assert_eq!(jobs.page_count(wrong.clone(), None), error, "{wrong}");
-        assert!(jobs.preview(wrong, 1, None) == Err(ErrorCode::UnsupportedFile));
+        // An image has a preview (a thumbnail in the list of the files), but no page count.
+        let preview = jobs.preview(wrong.clone(), 1, None);
+        assert_eq!(preview.is_ok(), wrong == photo, "{wrong}");
     }
     let large = write(&dir, "large.pdf", "%PDF-1.7\n");
     let file = fs::File::options().write(true).open(&large).unwrap();
@@ -1967,6 +1969,21 @@ fn clean_removes_the_metadata_of_photos() {
     fs::write(&turned, data).unwrap();
     let cleaned = run(&dir, "clean", &[&turned], &[]).unwrap().remove(0);
     assert_eq!((shape(&turned), shape(&cleaned)), ((15, 30), (15, 30)));
+    // The preview of a photo: one page, 240 pixels wide, with the orientation of the photo.
+    let previews = jobs(&dir);
+    let picture = previews.preview(turned.clone(), 1, None).unwrap();
+    let preview = mupdf::Image::from_bytes(&picture).unwrap();
+    assert_eq!((preview.width(), preview.height()), (240, 480));
+    assert_eq!(
+        previews.preview(turned.clone(), 2, None),
+        Err(ErrorCode::InvalidOption)
+    );
+    assert_eq!(
+        previews
+            .preview(png_photo(&dir, "p.png"), 1, None)
+            .map(|data| mupdf::Image::from_bytes(&data).unwrap().width()),
+        Ok(240)
+    );
     assert!(has_secrets(&fs::read(&cleaned).unwrap()).is_none());
 
     let gif = write(&dir, "x.gif", b"GIF89a\x01\0\x01\0\0\0\0;");
@@ -2018,7 +2035,7 @@ fn tracked(folder: &Path, name: &str) -> String {
         &b"\0\0\0\x0CjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 "[..],
         b"\0\0\0\x18xml <x>SecretJpx</x>",
         b"\0\0\0\x1CuuidSecretUuid0123456789",
-        b"\0\0\0\x0Ejp2c\xFF\x4F\xFF\x51\0\x02",
+        b"\0\0\0\x1Djp2c\xFF\x4F\xFF\x51\0\x02\xFF\x64\0\x0D\0\x01SecretCom",
     ]
     .concat();
     let objects: [(i32, Vec<u8>); 18] = [
@@ -2143,11 +2160,11 @@ fn clean_removes_the_metadata_of_a_pdf() {
     let locked = run(&dir, "protect", &[&input], &[("new_password", "1")])
         .unwrap()
         .remove(0);
-    let job = Job {
+    let cleaning = Job {
         password: Some("1".into()),
         ..job("clean", &[&locked], &[])
     };
-    let file = jobs(&dir).run(job, |_| {}).unwrap().remove(0);
+    let file = jobs(&dir).run(cleaning, |_| {}).unwrap().remove(0);
     let mut pdf = PdfDocument::open(file.to_str().unwrap()).unwrap();
     assert!(pdf.needs_password().unwrap() && pdf.authenticate("1").unwrap());
     assert!(pdf.trailer().unwrap().get_dict("Info").unwrap().is_none());
@@ -2158,6 +2175,40 @@ fn clean_removes_the_metadata_of_a_pdf() {
             .unwrap()
             .is_none()
     );
+    // The images still decode after an open with the password.
+    let page = pdf.load_page(0).unwrap();
+    let size = mupdf::Matrix::new_scale(2.0, 2.0);
+    let drawn = page
+        .to_pixmap(&size, &Colorspace::device_rgb(), false, true)
+        .unwrap();
+    assert_eq!(drawn.samples(), picture(&input, 0));
+
+    // The presets "Share without traces" and "Confidential" give files without the metadata.
+    let jobs = jobs(&dir);
+    let presets = jobs.list_rings().unwrap();
+    for (ring, password) in [(&presets[2], None), (&presets[3], Some("2"))] {
+        let mut steps = Job {
+            id: "preset".into(),
+            then: Some(ring.steps[1..].to_vec()),
+            ..job(&ring.steps[0].tool, &[&input], &[])
+        };
+        if let Some(password) = password {
+            steps.then.as_mut().unwrap()[0]
+                .options
+                .insert("new_password".into(), password.into());
+        }
+        let mut file = jobs.run(steps, |_| {}).unwrap().remove(0);
+        if let Some(password) = password {
+            let job = Job {
+                password: Some(password.into()),
+                ..job("unlock", &[&file.to_str().unwrap().to_owned()], &[])
+            };
+            file = jobs.run(job, |_| {}).unwrap().remove(0);
+        }
+        let found = content(file.to_str().unwrap());
+        assert_eq!(has_secrets(found.as_bytes()), None, "{}: {found}", ring.id);
+        assert_eq!(texts(file.to_str().unwrap()), texts(&input));
+    }
 }
 
 #[test]
@@ -2358,6 +2409,10 @@ fn each_step_of_a_chain_is_examined() {
     fails(job, ErrorCode::InvalidOption);
     // merge needs 2 files, and the first step gives 1.
     fails(
+        chain("compress", &[&a], &[("clean", &[]), ("compress", &[])]),
+        ErrorCode::InvalidOption,
+    );
+    fails(
         chain("compress", &[&a], &[("merge", &[])]),
         ErrorCode::UnsupportedFile,
     );
@@ -2426,7 +2481,7 @@ fn cancel_stops_a_chain() {
     let slow = slow(&dir);
     let job = Job {
         then: Some(vec![Step {
-            tool: "image_to_pdf".into(),
+            tool: "clean".into(),
             options: HashMap::new(),
         }]),
         ..slow
@@ -2475,6 +2530,19 @@ fn rings_are_saved_and_examined() {
             "clean+protect"
         ]
     );
+    // A light PDF: compress with the level high. The other presets use the defaults.
+    let level = HashMap::from([("level".to_owned(), "high".to_owned())]);
+    let options: Vec<_> = presets
+        .iter()
+        .flat_map(|ring| &ring.steps)
+        .map(|step| &step.options)
+        .collect();
+    assert_eq!(
+        options.iter().filter(|options| options.is_empty()).count(),
+        7
+    );
+    assert_eq!(presets[1].steps[1].options, level);
+
     // list_rings does not write. The presets keep their IDs until the first change.
     let file = dir.join("config/rings.json");
     assert!(!file.exists());
@@ -2583,7 +2651,8 @@ fn rings_are_saved_and_examined() {
     let any = next(&[], &[]).unwrap();
     assert!(any.contains(&"unlock") && any.contains(&"merge") && any.contains(&"image_to_pdf"));
     let any = next(&[], &["pdf_to_image"]).unwrap();
-    assert!(any.contains(&"image_to_pdf") && any.contains(&"clean") && !any.contains(&"split"));
+    assert!(any.contains(&"merge") && any.contains(&"clean"));
+    assert!(!any.contains(&"split") && !any.contains(&"image_to_pdf"));
     assert!(!next(&[], &["merge"]).unwrap().contains(&"unlock"));
     assert_eq!(
         next(&[], &["clean", "protect"]).unwrap(),
@@ -2594,6 +2663,34 @@ fn rings_are_saved_and_examined() {
         Err(ErrorCode::InvalidOption)
     );
     assert_eq!(next(&[], &["other"]), Err(ErrorCode::InvalidOption));
+    // A tool is only one time in a chain, and a step does not undo the previous step.
+    let after = next(&[&photo], &["image_to_pdf"]).unwrap();
+    assert!(
+        !after.contains(&"pdf_to_image")
+            && !after.contains(&"image_to_pdf")
+            && after.contains(&"compress")
+    );
+    assert!(
+        !next(&[], &["pdf_to_image"])
+            .unwrap()
+            .contains(&"image_to_pdf")
+    );
+    assert!(
+        !next(&[&a], &["compress", "clean"])
+            .unwrap()
+            .contains(&"compress")
+    );
+    assert!(next(&[&a, &b], &["merge"]).unwrap().contains(&"split"));
+    for wrong in [
+        &["compress", "compress"][..],
+        &["compress", "clean", "compress"],
+        &["image_to_pdf", "pdf_to_image"],
+        &["pdf_to_image", "image_to_pdf"],
+    ] {
+        assert_eq!(next(&[], wrong), Err(ErrorCode::InvalidOption), "{wrong:?}");
+        let steps: Vec<_> = wrong.iter().map(|tool| (*tool, &[][..])).collect();
+        assert!(jobs.save_ring(ring("Wrong", &steps)).is_err(), "{wrong:?}");
+    }
 
     jobs.delete_ring(&new.id).unwrap();
     assert_eq!(jobs.list_rings().unwrap().len(), 4);
@@ -2617,6 +2714,18 @@ fn rings_are_saved_and_examined() {
         .collect();
     assert_eq!(names.len(), 3, "{names:?}");
 
+    // A ring that is not valid also goes into a backup, so that the next change does not lose it.
+    fs::remove_file(dir.join("config/rings.damaged.json")).unwrap();
+    let mixed = r#"{"version":1,"rings":[{"id":"a1","name":"Good","steps":[{"tool":"compress","options":{}}]},{"id":"a2","name":"Bad","steps":[{"tool":"future","options":{}}]}]}"#;
+    fs::write(&file, mixed).unwrap();
+    assert_eq!(jobs.list_rings().unwrap().len(), 1);
+    jobs.delete_ring("unknown").unwrap();
+    assert_eq!(read("rings.damaged.json"), mixed);
+    assert_eq!(jobs.list_rings().unwrap().len(), 1);
+    // A file larger than the limit is damaged.
+    fs::write(&file, vec![b' '; (1 << 20) + 1]).unwrap();
+    assert_eq!(jobs.list_rings().unwrap().len(), 4);
+
     // The rings of a newer version of the app stay as they are.
     let newer = r#"{"version":2,"rings":[],"other":1}"#;
     fs::write(&file, newer).unwrap();
@@ -2636,25 +2745,29 @@ fn rings_are_saved_and_examined() {
         jobs.save_ring(ring("Long", &[("rotate", &[("pages", long)])]))
             .is_err()
     );
+    // The longest rings fit into the file: the number of rings stops first.
     let pages = "1,".repeat(MAX_VALUE / 2 - 1) + "1";
-    let options = [("pages", pages.as_str())];
-    let steps = vec![("rotate", &options[..]); 10];
-    let mut result = Ok(());
-    for number in 0..100 {
-        result = jobs
-            .save_ring(ring(&format!("Ring {number}"), &steps))
-            .map(|_| ());
-        if result.is_err() {
-            break;
-        }
+    let pages = [("pages", pages.as_str())];
+    let ranges = [("mode", "ranges"), ("pages", pages[0].1)];
+    let steps = [
+        ("organize", &pages[..]),
+        ("extract", &pages[..]),
+        ("remove", &pages[..]),
+        ("rotate", &pages[..]),
+        ("split", &ranges[..]),
+    ];
+    let mut saved = jobs.list_rings().unwrap().len();
+    while saved < 100 {
+        jobs.save_ring(ring(&format!("Ring {saved}"), &steps))
+            .unwrap();
+        saved += 1;
     }
-    assert_eq!(result, Err(ErrorCode::InvalidOption));
-    assert!(fs::metadata(&file).unwrap().len() <= 1 << 20);
-    let count = jobs.list_rings().unwrap().len();
-    assert!(
-        count > 4 && count < 100,
-        "the size stops it, not the number of rings"
+    assert_eq!(
+        jobs.save_ring(ring("One more", &[("compress", &[])])),
+        Err(ErrorCode::InvalidOption)
     );
+    assert!(fs::metadata(&file).unwrap().len() <= 1 << 20);
+    assert_eq!(jobs.list_rings().unwrap().len(), 100);
 }
 
 #[test]
@@ -2748,5 +2861,39 @@ fn chains_and_rings_on_the_command_line() {
     }
     let (code, _, errors) = ringus(&["ring", "No ring", "a.pdf"], "");
     assert!(code == 1 && errors.contains("ringus rings"), "{errors}");
+    // An order without sense stops before the question for a password.
+    for (args, message) in [
+        (
+            &["protect", "a.pdf", "+", "compress"][..],
+            "protect can only be the last step",
+        ),
+        (
+            &["to_markdown", "a.pdf", "+", "compress"],
+            "to_markdown can only be the last step",
+        ),
+        (
+            &["compress", "a.pdf", "+", "unlock"],
+            "unlock can only be the first step",
+        ),
+        (
+            &["compress", "a.pdf", "+", "compress"],
+            "compress cannot follow compress",
+        ),
+        (
+            &["compress", "a.pdf", "+", "clean", "+", "compress"],
+            "compress can be only one time in a chain",
+        ),
+        (
+            &["pdf_to_image", "a.pdf", "+", "image_to_pdf"],
+            "image_to_pdf cannot follow pdf_to_image",
+        ),
+    ] {
+        let (code, output, errors) = ringus(args, "");
+        assert_eq!(code, 2, "{args:?}");
+        assert!(
+            errors.starts_with(message) && !errors.contains("assword") && output.is_empty(),
+            "{errors}"
+        );
+    }
     assert!(ringus(&["--help"], "").1.contains("ringus ring"));
 }

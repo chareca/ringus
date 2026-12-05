@@ -260,20 +260,24 @@ fn place_mini(app: &AppHandle, window: &WebviewWindow, icon: Rect) -> tauri::Res
         })
         .collect();
     let place = mini_position(icon, pointer, &screens, (360.0, 440.0), points);
-    app.state::<Jobs>().log_details(
-        "mini_position",
-        serde_json::json!({
-            "icon": icon,
-            "pointer": [pointer.0, pointer.1],
-            "screens": screens.iter().map(|screen| [&screen.monitor[..], &screen.work[..], &[screen.scale]].concat()).collect::<Vec<_>>(),
-            "points": points,
-            "result": place.map(|(x, y)| [x, y]),
-        }),
-    );
     match place {
         Some((x, y)) if points => window.set_position(LogicalPosition::new(x, y)),
         Some((x, y)) => window.set_position(PhysicalPosition::new(x, y)),
-        None => Ok(()),
+        // The user has not confirmed the position on all the systems yet. Without a position, the log shows why.
+        None => {
+            let screens: Vec<_> = screens
+                .iter()
+                .map(|screen| [&screen.monitor[..], &screen.work[..], &[screen.scale]].concat())
+                .collect();
+            let details = serde_json::json!({
+                "icon": icon,
+                "pointer": [pointer.0, pointer.1],
+                "screens": screens,
+                "points": points,
+            });
+            app.state::<Jobs>().log_details("mini_position", details);
+            Ok(())
+        }
     }
 }
 

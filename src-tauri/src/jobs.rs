@@ -170,7 +170,8 @@ impl Jobs {
         page: usize,
         password: Option<String>,
     ) -> Result<Vec<u8>, ErrorCode> {
-        tools::check_file(&path, &[Kind::Pdf])?;
+        // An image has one page: its preview is a thumbnail in the list of the files.
+        tools::check_file(&path, &[Kind::Pdf, Kind::Image])?;
         tools::check_password(password.as_deref())?;
         // A grid of pages asks for many previews together. A maximum of 4 workers run.
         let _turn = self.previews[page % 4].lock();

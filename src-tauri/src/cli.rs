@@ -129,6 +129,13 @@ fn parse(args: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
     if result.command.is_empty() || result.then.iter().any(|step| step.tool.is_empty()) {
         return Err("Write the name of a tool.".into());
     }
+    if !result.then.is_empty() {
+        let then = result.then.iter().map(|step| step.tool.as_str());
+        let steps: Vec<_> = std::iter::once(result.command.as_str())
+            .chain(then)
+            .collect();
+        tools::check_order(&steps)?;
+    }
     if !["tools", "rings"].contains(&result.command.as_str()) && result.files.is_empty() {
         return Err("Write the name of a file.".into());
     }
