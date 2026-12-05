@@ -5,22 +5,17 @@
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"
 ignoreUntil = 2027-03-05T00:00:00Z
-reason = "chrono is unmaintained. It is in Cargo.lock, but no target of Ringus compiles it."
+reason = "chrono is unmaintained (no known vulnerability). `cargo tree -i chrono --target all` finds no path to it in the build of Ringus."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0370"
 ignoreUntil = 2027-03-05T00:00:00Z
-reason = "proc-macro-error is unmaintained. Only the GTK 3 macros of Tauri on Linux use it, and only at build time."
+reason = "proc-macro-error is unmaintained (no known vulnerability). Only glib-macros and gtk3-macros use it: macros run at build time, not in the app."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0429"
 ignoreUntil = 2027-03-05T00:00:00Z
-reason = "glib 0.18 VariantStrIter is unsound. Ringus does not use VariantStrIter. The fix (glib 0.20) needs a new GTK stack in Tauri."
-
-[[IgnoredVulns]]
-id = "GHSA-wrw7-89jp-8q8g"
-ignoreUntil = 2027-03-05T00:00:00Z
-reason = "The same glib advisory as RUSTSEC-2024-0429."
+reason = "glib 0.18 VariantStrIter is unsound. The Linux app contains glib. The Ringus code does not call VariantStrIter; its dependencies (gtk-rs, wry, Tauri) were not audited for it. The fix (glib 0.20) needs a new GTK stack in Tauri."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0371"
