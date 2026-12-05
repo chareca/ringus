@@ -3,10 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import type { Handoff as Sent, Inspection, Job, Progress, Ring, Tool } from "./contract";
-
-/** ring: the ID of a ring for the main window. Then tool is null. TODO: the contract does not have this field yet. */
-export type Handoff = Sent & { ring?: string };
+import type { Handoff, Inspection, Job, Progress, Ring, Tool } from "./contract";
 
 const tauri = {
   listTools: () => invoke<Tool[]>("list_tools"),

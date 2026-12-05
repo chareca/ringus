@@ -1,6 +1,6 @@
 import "./style.css";
 import { backend } from "./backend";
-import type { ErrorCode, Family, Inspection, Option, Ring, Tool } from "./contract";
+import type { ErrorCode, Family, FileInfo, Inspection, Option, Ring, Tool } from "./contract";
 import { field, h, icon } from "./dom";
 import { pageGrid } from "./grid";
 import { t } from "./i18n";
@@ -164,11 +164,12 @@ function homeScreen() {
         homeScreen();
         app.querySelector<HTMLElement>(".more")!.focus();
       },
-    }, t(allRings ? "rings.less" : "rings.more", { count: rings.length }));
+    }, t(allRings ? "rings.less" : "rings.more", { count: rings.length - 3 }));
+    const add = h("button", { type: "button", className: "add-ring", "aria-label": t("rings.new"), title: t("rings.new"), onclick: () => editorScreen(undefined) }, icon("plus"));
     return h("section", { className: "my-rings" },
-      h("h2", {}, t("family.rings")),
+      h("div", { className: "family-head" }, h("h2", {}, t("family.rings")), add),
       list.length ? h("ul", {}, ...list) : h("p", { className: "hint" }, t("rings.empty")),
-      h("div", { className: "ring-actions" }, more, h("button", { type: "button", className: "link", onclick: () => editorScreen(undefined) }, icon("plus"), t("rings.new"))));
+      more && h("div", { className: "ring-actions" }, more));
   }
 
   const best = tools.find((item) => item.id === found.tools[0]);
@@ -206,7 +207,9 @@ function toolScreen(current: Open) {
   const need = saved ? t("needs.ring") : t(`needs.${current.id}`);
   const blocked = () => (!files.length ? t("files.missing") : fits ? "" : need.startsWith("needs.") ? t("needs.other") : need);
   const submit = h("button", { className: "cta" }, saved ? t("ring.use") : label);
-  const locked = saved && fits ? found.files.filter((file) => file.locked).map(lockedField) : [];
+  const lockedFiles = found.files.filter((file) => file.locked);
+  // One field for all the locked files. A file with a different password asks for it in the dialog.
+  const locked = saved && fits && lockedFiles.length ? [lockedField(lockedFiles)] : [];
   const options = saved ? secrets(saved, tools) : (current as Tool).options;
 
   const form = h("form", { noValidate: true }, ...locked, ...options.map(option), problem, submit);
@@ -218,10 +221,11 @@ function toolScreen(current: Open) {
   };
 
   /** A ring asks for the password of a locked file at the start. */
-  function lockedField({ path }: { path: string }) {
-    const { el, input, setError } = field(t("password.label", { name: name(path) }), t("password.hint"), { type: "password", autocomplete: "off", value: passwords.get(path) ?? "" });
+  function lockedField(all: FileInfo[]) {
+    const label = all.length === 1 ? name(all[0]!.path) : describe(all);
+    const { el, input, setError } = field(t("password.label", { name: label }), t("password.hint"), { type: "password", autocomplete: "off", value: passwords.get(all[0]!.path) ?? "" });
     const check = () => {
-      if (input.value) passwords.set(path, input.value);
+      if (input.value) for (const { path } of all) passwords.set(path, input.value);
       setError(input.value ? "" : t("password.empty"));
       return input.value !== "";
     };
@@ -541,7 +545,7 @@ function confirmDelete(saved: Ring) {
   });
 }
 
-const infos = (paths: string[]) =>found.files.filter((file) => paths.includes(file.path));
+const infos = (paths: string[]) => found.files.filter((file) => paths.includes(file.path));
 
 // Passwords
 
@@ -612,6 +616,7 @@ async function run(current: Open, inputs: string[], outputDir?: string) {
     files: inputs,
     options,
     rest: steps?.rest,
+    joins: steps?.joins,
     outputDir,
     open: withPassword,
     progress(ratio, group) {

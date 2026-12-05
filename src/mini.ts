@@ -65,7 +65,8 @@ async function inspect(added: string[]) {
   if (busy) return sayWait();
   notice.textContent = t("mini.looking");
   const request = (asked = [...new Set([...(asked ?? (finished ? [] : paths())), ...waiting])]);
-  const result = await Promise.all([backend.inspect(request), backend.listRings()]).catch((error: unknown) => {
+  // Without rings, the tools still work.
+  const result = await Promise.all([backend.inspect(request), backend.listRings().catch(() => [])]).catch((error: unknown) => {
     if (asked === request) asked = undefined;
     for (const path of request) waiting.delete(path); // If not, the next inspection fails too.
     throw error;
@@ -136,7 +137,7 @@ async function use(tool: Tool, saved?: Ring) {
     show(true, [percent, filesLabel(found.files)], cancel);
     progress(part);
   });
-  const job = start({ tool, files: paths(), options: steps ? steps.first.options : defaults(tool), rest: steps?.rest, progress });
+  const job = start({ tool, files: paths(), options: steps ? steps.first.options : defaults(tool), rest: steps?.rest, joins: steps?.joins, progress });
   const { outputs, failures } = await job.done;
   busy = false;
   finished = true;

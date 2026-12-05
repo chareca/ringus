@@ -95,7 +95,12 @@ test("the mock: next_tools follows the files of each step", () => {
 test("a ring asks for its passwords, and each step gets only its own", () => {
   const secret = { id: "secret", name: "S", steps: [{ tool: "clean", options: {} }, { tool: "protect", options: {} }] };
   expect(secrets(secret, tools).map((option) => option.id)).toEqual(["new_password"]);
-  expect(chain(secret, tools, { new_password: "x" })).toEqual({ first: { tool: "clean", options: {} }, rest: [{ tool: "protect", options: { new_password: "x" } }] });
+  expect(chain(secret, tools, { new_password: "x" })).toEqual({ first: { tool: "clean", options: {} }, rest: [{ tool: "protect", options: { new_password: "x" } }], joins: false });
+});
+
+test("a ring joins the files if one of its steps joins: if not, each file runs alone", () => {
+  expect(chain(ring("a", "clean", "compress"), tools, {}).joins).toBe(false);
+  expect(chain(ring("b", "compress", "merge"), tools, {}).joins).toBe(true);
 });
 
 test("My Rings shows 3 rings, the rings that fit first, and all of them on request", () => {

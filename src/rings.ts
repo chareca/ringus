@@ -11,13 +11,17 @@ export async function badStep(steps: Step[], next: (before: string[]) => Promise
   return fits.indexOf(false);
 }
 
-/** The parts of the job: the first step, and the rest (Job.then). Each step gets the passwords of its own options. */
+/**
+ * The parts of the job: the first step, and the rest (Job.then). Each step gets the passwords of its own options.
+ * joins: a step joins the files, so all the files go in one job. If not, each file runs alone, with its own password and failure.
+ */
 export function chain(ring: Ring, tools: Tool[], passwords: Record<string, string>) {
   const [first, ...rest] = ring.steps.map(({ tool, options }): Step => {
     const own = secrets({ ...ring, steps: [{ tool, options }] }, tools).map((option) => [option.id, passwords[option.id] ?? ""]);
     return { tool, options: { ...options, ...Object.fromEntries(own) } };
   });
-  return { first: first!, rest };
+  const joins = ring.steps.some((step) => tools.find((tool) => tool.id === step.tool)?.joins);
+  return { first: first!, rest, joins };
 }
 
 /** The rings for the home screen: the rings that fit come first. all: false shows only 3. */

@@ -33,6 +33,10 @@
 .pick::after { content: ""; margin-left: 8px; color: var(--gold); opacity: 0; transition: translate 0.15s, opacity 0.15s; }
 
 /* My Rings */
+.family-head { display: flex; align-items: center; gap: 10px; }
+.add-ring { display: grid; place-items: center; width: 28px; height: 28px; margin-bottom: 2px; color: var(--gold); }
+.add-ring .icon { transform: scale(1.4); }
+@media (hover: hover) { .add-ring:hover { color: var(--text); } }
 .ring-actions { display: flex; flex-wrap: wrap; gap: 0 4px; margin: 2px 0 0 -8px; }
 .ring-actions .link { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
 

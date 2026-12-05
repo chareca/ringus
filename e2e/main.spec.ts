@@ -554,7 +554,7 @@ test("My Rings: 3 of 4 rings, 'Ver más' shows all, and with files only the ring
   await page.goto("/");
   await expect(rings(page).getByRole("heading", { name: "My Rings" })).toBeVisible();
   await expect(rings(page).locator(".pick")).toHaveCount(3);
-  const more = rings(page).getByRole("button", { name: "Ver más (4)" });
+  const more = rings(page).getByRole("button", { name: "Ver más (1)" });
   await more.click();
   await expect(rings(page).locator(".pick")).toHaveCount(4);
   await expect(rings(page).getByRole("button", { name: "Ver menos" })).toBeFocused();
@@ -603,7 +603,7 @@ test("make, edit and delete a ring", async ({ page, axe }) => {
   await expect(page.getByRole("radio", { name: "Fuerte, archivo más chico" })).toBeChecked();
   await page.getByRole("button", { name: "Guardar el ring" }).click();
   await expect(page.locator("#notice")).toHaveText("Guardaste «Facturas».");
-  await rings(page).getByRole("button", { name: "Ver más (5)" }).click();
+  await rings(page).getByRole("button", { name: "Ver más (2)" }).click();
 
   await rings(page).getByRole("button", { name: "Facturas" }).click();
   await expect(page.getByText("Comprimir PDF → Proteger PDF")).toBeVisible();
@@ -647,7 +647,7 @@ test("run a ring: the app asks for the passwords at the start, and shows only th
   // A locked input: its password is a field of the form.
   await page.getByRole("button", { name: "Empezar de nuevo" }).click();
   await choose(page, "protegido.pdf", "b.pdf");
-  await rings(page).getByRole("button", { name: "Ver más (4)" }).click();
+  await rings(page).getByRole("button", { name: "Ver más (1)" }).click();
   await rings(page).getByRole("button", { name: "Listo para mandar" }).click();
   await page.getByLabel("Contraseña de protegido.pdf").fill("1234");
   await page.getByRole("button", { name: "Usar el ring" }).click();
@@ -722,4 +722,47 @@ test("the mini window: the states of its actions are readable, the most probable
 
   await state("rings-only", ["soloring.pdf"]);
   await expect(page.locator(".tools .cta")).toHaveText("Compartir sin rastros");
+});
+
+test("a ring runs each file alone: each locked file has its own password, and a damaged file stops only itself", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "protegido.pdf", "protegido2.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByLabel(/^Contraseña de/).fill("1234");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  // The second file has a different password: the app asks for it, one time.
+  await expect(page.getByText("Esa contraseña no abre")).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText("protegido2.pdf");
+  await axe();
+  await page.getByRole("dialog").getByLabel(/^Contraseña de/).fill("5678");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-compress.pdf", "protegido2-compress.pdf"]);
+
+  await page.getByRole("button", { name: "Empezar de nuevo" }).click();
+  await choose(page, "bien.pdf", "roto.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Listo, pero faltó algo" })).toBeVisible();
+  await expect(page.locator(".outcome li")).toHaveText(["bien-compress.pdf", "roto.pdf"]);
+  await axe();
+});
+
+test("two locked files with the same password: a ring asks for it one time", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "protegido.pdf", "otro-protegido.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await expect(page.getByLabel(/^Contraseña de/)).toHaveCount(1);
+  await page.getByLabel(/^Contraseña de/).fill("1234");
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-compress.pdf", "otro-protegido-compress.pdf"]);
+  await expect(page.locator("dialog")).toHaveCount(0);
+});
+
+test("no text uses ligatures: in Pixelify Sans, \"fi\" looks like \"A\"", async ({ page }) => {
+  for (const path of ["/", "/mini.html"]) {
+    await page.goto(path);
+    await expect(page.locator(".drop")).toBeVisible();
+    const on = await page.evaluate(() => [...document.querySelectorAll("body *")].filter((el) => getComputedStyle(el).fontVariantLigatures !== "none").map((el) => el.tagName));
+    expect(on, path).toEqual([]);
+  }
 });

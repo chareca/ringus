@@ -13,13 +13,14 @@ export function toCode(error: unknown): ErrorCode {
 
 /**
  * Runs the tool: one time for all the files (joins), or one time for each file. A failure does not stop the other files.
- * rest: the next tools of a ring (Job.then). Then Rust gets all the files in one job.
+ * rest: the next tools of a ring (Job.then). joins: a step of the ring joins the files (default: the tool joins).
  */
 export function start(job: {
   tool: Tool;
   files: string[];
   options: Record<string, string>;
   rest?: Step[];
+  joins?: boolean;
   outputDir?: string;
   progress: (ratio: number, group: string[]) => void;
   /** Adds the password, if the files need one. */
@@ -27,7 +28,7 @@ export function start(job: {
 }) {
   // The setting "Files". "" is the folder of the original.
   const outputDir = job.outputDir ?? (localStorage.getItem("folder") || undefined);
-  const groups = job.tool.joins || job.rest ? [job.files] : job.files.map((file) => [file]);
+  const groups = (job.joins ?? job.tool.joins) ? [job.files] : job.files.map((file) => [file]);
   const open = job.open ?? ((_: string[], call: Call) => call());
   let id = "";
   let stopped = false;

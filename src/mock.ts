@@ -1,11 +1,11 @@
 // Development only: the commands of Rust for a normal browser. The file name selects the result:
-// "protegido" needs the password 1234, "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
+// "protegido" needs the password 1234 ("protegido2": 5678), "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
 // "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
 // The address "/?tarde" has a slow list of tools.
 // "sinprograma" does not find markitdown. "soloring" gets no tools, only rings (a state of the mini window).
 // The rings stay in the localStorage of the browser, so that the two windows see the same rings.
-import type { Backend, Handoff } from "./backend";
-import type { ErrorCode, FileInfo, Option, Ring, Tool } from "./contract";
+import type { Backend } from "./backend";
+import type { ErrorCode, FileInfo, Handoff, Option, Ring, Tool } from "./contract";
 
 const choice = (id: string, ...choices: string[]): Option => ({ id, kind: "choice", choices, required: false });
 const pages = (required = false): Option => ({ id: "pages", kind: "pages", required });
@@ -35,7 +35,8 @@ const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const cancelled = new Set<string>();
 
 function check(path: string, password?: string): ErrorCode | undefined {
-  if (path.includes("protegido") && password !== "1234") return password ? "wrong_password" : "password_required";
+  const key = path.includes("protegido2") ? "5678" : "1234";
+  if (path.includes("protegido") && password !== key) return password ? "wrong_password" : "password_required";
   return path.includes("roto") ? "damaged_file" : undefined;
 }
 
@@ -59,7 +60,7 @@ const RULES: { id: string; kinds?: FileInfo["kind"][]; locked?: boolean; min?: n
   { id: "remove", max: 1 },
   { id: "protect", locked: false },
   { id: "repair" },
-  { id: "clean", kinds: ["pdf", "image"], locked: false },
+  { id: "clean", kinds: ["pdf", "image"] },
   { id: "restrict", locked: false },
 ];
 const fitting = (files: FileInfo[]) =>
@@ -124,8 +125,9 @@ export const mock: Backend = {
   async takeHandoff() {
     const all = handoffs();
     localStorage.setItem("handoff", "[]");
-    const same = (key: "tool" | "ring") => (all.every((one) => one[key] === all[0]![key]) ? all[0]?.[key] : undefined);
-    return { tool: same("tool") ?? null, ring: same("ring") ?? undefined, paths: all.flatMap((one) => one.paths) };
+    // As in Rust: the last handoff with a tool or a ring selects it.
+    const last = all.findLast((one) => one.tool || one.ring);
+    return { tool: last?.tool ?? null, ring: last?.ring, paths: all.flatMap((one) => one.paths) };
   },
   async onHandoff(receive) {
     addEventListener("storage", (event) => event.key === "handoff" && receive());
