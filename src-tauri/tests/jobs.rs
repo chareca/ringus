@@ -2429,6 +2429,51 @@ fn rings_fit_as_the_app_runs_them() {
     assert!(found.contains(&organize));
     let found = jobs.inspect(vec![b.clone()]).unwrap().rings;
     assert!(found.contains(&two) && !found.contains(&one), "{found:?}");
+    // In the mode "each", a page list has no effect: a job and a new ring with one are not valid.
+    let each_with_pages = ring(
+        "Each",
+        &[
+            ("split", &[("mode", "each"), ("pages", "2")]),
+            ("merge", &[]),
+        ],
+    );
+    assert_eq!(
+        jobs.save_ring(each_with_pages),
+        Err(ErrorCode::InvalidOption)
+    );
+    let split = job("split", &[&b], &[("pages", "2")]);
+    assert_eq!(jobs.run(split, |_| {}), Err(ErrorCode::InvalidOption));
+    let each = jobs
+        .save_ring(ring(
+            "Each",
+            &[("split", &[("mode", "each")]), ("merge", &[])],
+        ))
+        .unwrap();
+    assert!(
+        jobs.inspect(vec![b.clone()])
+            .unwrap()
+            .rings
+            .contains(&each.id)
+    );
+    // A file of an earlier build can have one: Rust removes it when it loads the file, with a log line.
+    let file = dir.join("config/rings.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace(r#""mode": "each""#, r#""mode": "each", "pages": "2""#),
+    )
+    .unwrap();
+    let loaded = jobs.list_rings().unwrap();
+    let loaded = loaded.iter().find(|ring| ring.id == each.id).unwrap();
+    assert!(!loaded.steps[0].options.contains_key("pages"));
+    assert!(
+        jobs.inspect(vec![b.clone()])
+            .unwrap()
+            .rings
+            .contains(&each.id)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(log.contains("option without effect"), "{log}");
 }
 
 #[test]
@@ -3175,6 +3220,16 @@ fn chains_and_rings_on_the_command_line() {
         ),
         (&["ring", "-f", "a.pdf"], "Write the command of a ring"),
         (&["merge"], "Write the name of a file"),
+        (
+            &["split", "a.pdf", "--pages", "1"],
+            "--pages works only with --mode ranges",
+        ),
+        (
+            &[
+                "-c", "split", "--mode", "each", "--pages", "1", "merge", "-f", "a.pdf",
+            ],
+            "--pages works only with --mode ranges",
+        ),
         (
             &["-c", "protect", "compress", "-f", "a.pdf"],
             "protect can only be the last step",

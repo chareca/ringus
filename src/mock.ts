@@ -2,7 +2,7 @@
 // "protegido" needs the password 1234 ("protegido2": 5678), "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
 // "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
 // The address "/?tarde" has a slow list of tools.
-// "sinprograma" does not find markitdown. "unavez" has a first preview that fails. A ring with "tarde" in its name saves slowly. "soloring" gets no tools, only rings (a state of the mini window).
+// "sinprograma" does not find markitdown. "unavez" has a first preview that fails. A ring with "tarde" in its name saves and deletes slowly. "soloring" gets no tools, only rings (a state of the mini window).
 // The rings stay in the localStorage of the browser, so that the two windows see the same rings.
 import type { Backend } from "./backend";
 import { commandOf, validCommand } from "./commands";
@@ -147,6 +147,7 @@ export const mock: Backend = {
     if (paths.length > 1000) return fail("unsupported_file");
     const files = paths.map(info);
     if (paths.some((path) => path.includes("tarde"))) await wait(700);
+    console.info("inspected", paths.map((path) => path.split("/").pop()).join(" ")); // The tests wait for it.
     return { files, tools: files.length && !paths.some((path) => path.includes("soloring")) ? fitting(files) : [], rings: files.length ? rings().filter((ring) => fits(paths, ring)).map((ring) => ring.id) : [] };
   },
   // The two windows are two pages of the same browser.
@@ -203,13 +204,20 @@ export const mock: Backend = {
     if (bad || !fits([], ring) || !validCommand(command) || taken) return fail("invalid_option");
     const saved = { ...ring, command, id: ring.id || crypto.randomUUID() };
     keep(list.some((one) => one.id === saved.id) ? list.map((one) => (one.id === saved.id ? saved : one)) : [...list, saved]);
+    console.info("save_ring", saved.name);
     return saved;
   },
-  deleteRing: async (id) => keep(rings().filter((one) => one.id !== id)),
+  async deleteRing(id) {
+    const ring = rings().find((one) => one.id === id);
+    if (ring?.name.includes("tarde")) await wait(700);
+    keep(rings().filter((one) => one.id !== id));
+    console.info("delete_ring", ring?.name);
+  },
   cancel: async (id) => void cancelled.add(id),
   async pageCount(path, password) {
     if (path.includes("hojas")) await wait(700);
     const code = check(path, password);
+    console.info("page_count", path.split("/").pop());
     return code ? fail(code) : 12;
   },
   async preview(path, page, password) {

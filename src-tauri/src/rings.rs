@@ -168,6 +168,16 @@ impl Jobs {
                 && ids.insert(ring.id.clone())
                 && (ring.command.is_empty() || used.insert(ring.command.clone()))
         };
+        let mut saved = saved;
+        // A file of an earlier build can have an option without effect. It goes, with a log line.
+        let mut normalized = false;
+        for step in saved.rings.iter_mut().flat_map(|ring| &mut ring.steps) {
+            normalized |= step.normalize();
+        }
+        if normalized {
+            let failure = Failure::new(ErrorCode::InvalidOption, "option without effect removed");
+            self.log("ring", Some("load"), Some(&failure), Duration::ZERO);
+        }
         let all = saved.rings.len();
         let mut rings: Vec<_> = saved
             .rings

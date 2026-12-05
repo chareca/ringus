@@ -178,6 +178,10 @@ for (const [width, height] of [[1000, 730], [1100, 720], [1400, 900], [800, 600]
 
 // Regression tests
 
+/** A message of the mock in the console: an observable end of a slow call. */
+const logged = (page: Page, start: string, part = "") =>
+  page.waitForEvent("console", (message) => message.text().startsWith(start) && message.text().includes(part));
+
 /** The calls of set_busy. The mock writes them to the console. */
 function busyCalls(page: Page) {
   const calls: string[] = [];
@@ -205,10 +209,11 @@ test("the window is busy from the first file to the last file", async ({ page })
 test("a late page count does not change the options of a different tool", async ({ page }) => {
   await page.goto("/");
   await choose(page, "hojas.pdf");
+  const counted = logged(page, "page_count", "hojas.pdf");
   await page.getByRole("button", { name: "Ordenar páginas" }).click();
   await page.getByRole("button", { name: "Volver" }).click();
   await page.locator(".pick", { hasText: "Comprimir PDF" }).click();
-  await page.waitForTimeout(900);
+  await counted;
   await page.locator("form .cta").click();
   await expect(page.getByRole("heading", { name: "Listo", exact: true })).toBeVisible();
 });
@@ -237,7 +242,7 @@ for (const path of ["/", "/mini.html"]) {
       await drag(page, "drop", "tarde.pdf");
       await page.locator(".tools .cta").click();
     }
-    await page.waitForTimeout(1000);
+    await expect(page.getByText("Llegaron archivos nuevos")).toBeVisible(); // The late inspection ended.
     await expect(page.getByRole("progressbar")).toBeVisible();
     await page.getByRole("button", { name: "Cancelar" }).click();
     await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
@@ -250,11 +255,12 @@ for (const path of ["/", "/mini.html"]) {
     if (path === "/") await page.locator(".drop .cta").click();
     const start = page.locator(path === "/" ? "form .cta" : ".tools .cta");
     await expect(start).toBeVisible();
+    const inspected = logged(page, "inspected", "tarde.pdf");
     await drag(page, "drop", "tarde.pdf");
     await start.click();
     const result = page.getByRole("heading", { name: "No se pudo" });
     await expect(result).toBeVisible();
-    await page.waitForTimeout(1000);
+    await inspected;
     await expect(result).toBeVisible();
     await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
     await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
@@ -336,9 +342,10 @@ test("two handoffs and a drop during a task are all kept", async ({ page, contex
 test("a late page count does not ask for a password on a different screen", async ({ page }) => {
   await page.goto("/");
   await choose(page, "hojas-protegido.pdf");
+  const counted = logged(page, "page_count", "hojas-protegido.pdf");
   await page.getByRole("button", { name: "Ordenar páginas" }).click();
   await page.getByRole("button", { name: "Volver" }).click();
-  await page.waitForTimeout(900);
+  await counted;
   await expect(page.locator("dialog")).toHaveCount(0);
 });
 
@@ -395,10 +402,11 @@ test("an inspection from a result does not replace the result of a retry", async
   await choose(page, "lectura.pdf");
   await page.locator(".drop .cta").click();
   await page.locator("form .cta").click();
+  const inspected = logged(page, "inspected", "tarde.pdf");
   await drag(page, "drop", "tarde.pdf");
   await page.getByRole("button", { name: "Guardar en otra carpeta" }).click();
   await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
-  await page.waitForTimeout(1000);
+  await inspected;
   await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
   await page.getByRole("button", { name: "Abrir los archivos que llegaron" }).click();
   await expect(page.locator(".drop").getByText("tarde.pdf").first()).toBeVisible();
@@ -448,8 +456,7 @@ test("the mini window keeps the files that arrive during a handoff", async ({ pa
   await choose(page, "tarde.pdf");
   await page.getByRole("button", { name: "Extraer páginas" }).click();
   await drag(page, "drop", "b.pdf");
-  await page.waitForTimeout(1000);
-  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible();
+  await expect(page.locator(".drop").getByText("b.pdf").first()).toBeVisible(); // After the handoff.
 });
 
 test("the mini window sends only the failed files to the main window", async ({ page }) => {
@@ -942,11 +949,12 @@ test("a late save of a ring refreshes the rings, but does not close a newer edit
   await page.getByLabel("Nombre", { exact: true }).fill("tarde");
   await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
   await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde");
   await page.getByRole("button", { name: "Guardar el ring" }).click();
   await page.getByRole("button", { name: "Volver" }).click();
   await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
   await page.getByLabel("Nombre", { exact: true }).fill("Otro");
-  await page.waitForTimeout(1000); // The mock saves "tarde" after 700 ms.
+  await saved;
   await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeVisible();
   await expect(page.getByLabel("Nombre", { exact: true })).toHaveValue("Otro");
   await page.getByRole("button", { name: "Volver" }).click();
@@ -1017,4 +1025,32 @@ test("the command name of a ring follows the name until the user edits it", asyn
   await expect(command).toHaveValue("confidencial");
   await name.fill("Secreto");
   await expect(command).toHaveValue("confidencial");
+});
+
+test("a late save or delete of a ring shows the new list on the home screen, and the focus stays", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await expect(rings(page).getByRole("button", { name: "Ver más (1)" })).toBeVisible();
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).focus();
+  await saved;
+  await expect(rings(page).getByRole("button", { name: "Ver más (2)" })).toBeVisible();
+  await expect(rings(page).getByRole("button", { name: "Nuevo ring" })).toBeFocused();
+
+  await rings(page).getByRole("button", { name: "Ver más (2)" }).click();
+  await rings(page).getByRole("button", { name: "tarde" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  const deleted = logged(page, "delete_ring", "tarde");
+  await page.getByRole("dialog").getByRole("button", { name: "Borrar", exact: true }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await expect(page.getByRole("heading", { name: "Ringus" })).toBeVisible();
+  await deleted;
+  await expect(rings(page).getByRole("button", { name: "tarde" })).toHaveCount(0);
 });

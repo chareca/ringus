@@ -137,6 +137,9 @@ fn parse(args: Vec<std::ffi::OsString>) -> Result<Option<Args>, String> {
     if result.command.is_empty() {
         return Err("Write the name of a tool.".into());
     }
+    if let Some(message) = result.steps.iter().find_map(Step::option_without_effect) {
+        return Err(message.into());
+    }
     if chain {
         if result.steps.len() < 2 {
             return Err("A chain needs at least 2 tools.".into());

@@ -558,11 +558,11 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
       const bad = await checkOrder();
       if (bad >= 0) {
         problem.textContent = t("ring.order_problem");
-        return app.querySelector<HTMLElement>(`#step-${bad}`)?.parentElement?.querySelector("button")?.focus();
+        return app.querySelector<HTMLElement>(`#step-${bad}`)?.parentElement?.querySelector<HTMLElement>("button:enabled")?.focus();
       }
       const ring = await backend.saveRing({ ...draft, name: draft.name.trim(), steps: draft.steps.map(normal) });
       await reload();
-      if (editing !== draft) return; // The user left this editor during the save.
+      if (editing !== draft) return redrawHome(); // The user left this editor during the save.
       leave(from ? (rings.find((item) => item.id === ring.id) ?? undefined) : undefined);
       notice.textContent = t("ring.saved", { name: ring.name });
     } catch (error) {
@@ -578,7 +578,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     try {
       await backend.deleteRing(from.id);
       await reload();
-      if (editing !== draft) return; // The user left this editor during the delete.
+      if (editing !== draft) return redrawHome(); // The user left this editor during the delete.
       leave(undefined);
       notice.textContent = t("ring.deleted", { name: from.name });
     } catch (error) {
@@ -596,6 +596,14 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
   show("editor", label,
     h("header", {}, back(() => leave(from)), heading(label), h("p", {}, t("ring.about"))),
     form);
+}
+
+/** A late change of the rings: the home screen shows the new list. The focus stays on the control with the same text. */
+function redrawHome() {
+  if (screen !== "home") return;
+  const text = app.contains(document.activeElement) ? document.activeElement?.textContent : undefined;
+  homeScreen();
+  if (text) [...app.querySelectorAll("button")].find((el) => el.textContent === text && !el.disabled)?.focus();
 }
 
 function confirmDelete(saved: Ring) {

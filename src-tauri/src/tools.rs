@@ -545,12 +545,11 @@ impl Files {
                     (1, 1)
                 }
                 "split" => match options.get(index) {
-                    // Each part of the list ("1-2,3") is one file. "each" with a list: one file for each page.
+                    // Each part of the list ("1-2,3") is one file. The mode "each" has no list (normalize).
                     Some(options) => {
                         let pages = parse_pages(value("split", options, "pages"));
                         let parts = match (value("split", options, "mode"), pages) {
                             ("ranges", Some(groups)) => Some(groups.len()),
-                            (_, Some(groups)) => Some(groups.concat().len()),
                             _ => None,
                         };
                         match parts {
@@ -703,6 +702,31 @@ fn value<'a>(tool: &str, options: &'a HashMap<String, String>, id: &str) -> &'a 
         .unwrap_or("")
 }
 
+/// An option that has no effect: the page list of split in the mode "each". A job and a new ring with it
+/// are not valid, because the user expects an effect. Only a file of an earlier build loses it (normalize).
+fn without_effect(tool: &str, options: &HashMap<String, String>) -> bool {
+    tool == "split"
+        && value(tool, options, "mode") == "each"
+        && options.get("pages").is_some_and(|pages| !pages.is_empty())
+}
+
+impl Step {
+    /// Removes an option without effect. True if there was one.
+    pub fn normalize(&mut self) -> bool {
+        let found = without_effect(&self.tool, &self.options);
+        if found {
+            self.options.remove("pages");
+        }
+        found
+    }
+
+    /// The text for the command line, if the step has an option without effect.
+    pub fn option_without_effect(&self) -> Option<&'static str> {
+        without_effect(&self.tool, &self.options)
+            .then_some("--pages works only with --mode ranges.")
+    }
+}
+
 /// The options of one step. A ring has no passwords: the app asks for them when the user runs it.
 fn check_options(
     tool: &str,
@@ -726,6 +750,7 @@ fn check_options(
     let ranges = value(tool.id, options, "mode") == "ranges";
     let short = |value: &String| !ring || value.len() <= MAX_VALUE;
     if !options.keys().all(known)
+        || without_effect(tool.id, options)
         || !options.values().all(short)
         || !tool.options.iter().all(valid)
         || (ranges && value(tool.id, options, "pages").is_empty())

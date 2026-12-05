@@ -169,23 +169,70 @@ fn inline(object: &PdfObject) -> Result<()> {
 }
 
 fn jpeg_inline(content: &[u8]) -> bool {
-    let space = |byte: Option<&u8>| byte.is_none_or(|byte| b"\0\t\n\x0c\r ".contains(byte));
-    let token = |at: usize, word: &[u8]| {
-        content[at..].starts_with(word)
-            && (at == 0 || space(content.get(at - 1)) || b"]>)".contains(&content[at - 1]))
-            && (space(content.get(at + 2)) || content.get(at + 2) == Some(&b'/'))
-    };
+    let space = |byte: u8| b"\0\t\n\x0c\r ".contains(&byte);
+    let delimiter = |byte: u8| b"()<>[]{}/%".contains(&byte);
+    let end = content.len();
     let mut at = 0;
-    while let Some(start) = (at..content.len()).find(|at| token(*at, b"BI")) {
-        let Some(end) = (start + 2..content.len()).find(|at| token(*at, b"ID")) else {
-            return false;
-        };
-        let dict = &content[start..end];
-        let has = |name: &[u8]| dict.windows(name.len()).any(|part| part == name);
-        if has(b"/DCT") || has(b"/JPX") {
-            return true;
+    // Some(found): between BI and ID. found: the dictionary names a JPEG or JPEG 2000 filter.
+    let mut image: Option<bool> = None;
+    while at < end {
+        let byte = content[at];
+        if space(byte) {
+            at += 1;
+        } else if byte == b'(' {
+            // A literal string: nested parentheses, and a backslash escapes the next byte.
+            let mut depth = 0;
+            while at < end {
+                match content[at] {
+                    b'\\' => at += 1,
+                    b'(' => depth += 1,
+                    b')' if depth == 1 => break,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                at += 1;
+            }
+            at += 1;
+        } else if byte == b'<' && content.get(at + 1) == Some(&b'<') {
+            at += 2;
+        } else if byte == b'<' || byte == b'%' {
+            // A hex string ends at ">", a comment at the end of the line.
+            let stop = |next: &u8| {
+                if byte == b'<' {
+                    *next == b'>'
+                } else {
+                    b"\r\n".contains(next)
+                }
+            };
+            at += content[at..].iter().position(stop).unwrap_or(end - at) + 1;
+        } else {
+            let start = at;
+            at += 1;
+            if byte == b'/' || !delimiter(byte) {
+                while at < end && !space(content[at]) && !delimiter(content[at]) {
+                    at += 1;
+                }
+            }
+            let token = &content[start..at];
+            match image {
+                None if token == b"BI" => image = Some(false),
+                Some(true) if token == b"ID" => return true,
+                Some(false) if token == b"ID" => {
+                    // The data of the image is binary. It ends before " EI".
+                    let finish = (at..end.saturating_sub(1)).find(|&place| {
+                        space(content[place - 1])
+                            && content[place..].starts_with(b"EI")
+                            && content.get(place + 2).is_none_or(|next| space(*next))
+                    });
+                    at = finish.map_or(end, |finish| finish + 2);
+                    image = None;
+                }
+                Some(_) if token.starts_with(b"/DCT") || token.starts_with(b"/JPX") => {
+                    image = Some(true);
+                }
+                _ => {}
+            }
         }
-        at = end + 2;
     }
     false
 }
@@ -482,6 +529,19 @@ fn the_orientation_stays_and_an_incomplete_file_fails() {
     assert_eq!(jpeg(restart).unwrap(), restart);
     assert!(jpeg_inline(b"q BI /W 1 /H 1 /F /DCT ID \xFF\xD8 EI Q"));
     assert!(jpeg_inline(b"BI/F[/AHx/JPXDecode]ID x EI"));
+    // Text, hex strings and comments that look like an inline image are not one.
+    assert!(!jpeg_inline(
+        b"BT (Use BI /F /DCTDecode ID as an example) Tj ET"
+    ));
+    assert!(!jpeg_inline(
+        b"BT (a \\) (b) BI /F /DCT ID) Tj (c\\\\) Tj ET"
+    ));
+    assert!(!jpeg_inline(
+        b"BT <4249202F4443> Tj ET % BI /F /DCT ID\nq Q"
+    ));
+    assert!(jpeg_inline(
+        b"BT (x (y) z) Tj ET % note\nBI /W 1 /F /JPX ID \x00 EI"
+    ));
     assert!(!jpeg_inline(
         b"q BI /W 1 /H 1 /CS /G ID \x80 EI Q BT (BIG /DCT text ID) Tj ET"
     ));
