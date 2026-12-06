@@ -27,6 +27,11 @@ export type FileInfo = {
   kind: "pdf" | "image" | "document" | "unsupported";
   /** The PDF needs a password to open. */
   locked: boolean;
+  /**
+   * The PDF opens without a password, and its restrictions do not permit copies. pdf_to_image ignores this
+   * restriction, so the user gets a notice. Always false for a locked file and for other kinds (inspect cannot know).
+   */
+  noCopy: boolean;
 };
 
 /**
@@ -98,6 +103,8 @@ export type ErrorCode =
   | "invalid_option"
   | "cannot_write"
   | "missing_program"
+  /** The file has restrictions, and the tool writes a new encryption (merge, protect, restrict). Unlock it first. */
+  | "restricted"
   | "cancelled"
   | "internal";
 
@@ -132,10 +139,11 @@ export type ErrorCode =
  * Rust opens and destroys "mini" when the user clicks the icon in the menu bar. It does not close when it loses the focus.
  *
  * The tools of version 0.1 (id: options). * = required. Q = quick.
- * merge Q (2 or more files; PDF files and images together are permitted)
+ * merge Q (2 or more files; PDF files and images together are permitted; not for files with restrictions)
  * split Q: mode(each,ranges) pages | remove: pages* | extract: pages* | organize: pages*   (these 3: exactly 1 file)
  * rotate: angle(90,180,270) pages | compress Q: level(medium,low,high) | repair Q
- * protect: new_password* (not for locked files) | unlock (locked files, and files with restrictions: then `password` is the owner password)
+ * protect: new_password* (not for locked files or files with restrictions) | unlock (locked files, and files with restrictions: then `password` is the owner password).
+ *   unlock removes the password and also the restrictions, with the open password or with the owner password.
  * image_to_pdf Q: size(fit,a4) margin(none,small,large) | pdf_to_image Q: mode(pages,images) dpi(150,300)
  * to_markdown Q (PDF files and documents). It uses Microsoft markitdown. Error "missing_program": the installation does not include it.
  * Version 0.2 (family "security"):
@@ -149,23 +157,36 @@ export type ErrorCode =
  *   content is written again too.
  *   An inline image in a color space without a device name (CalRGB, Lab, a separation) gets RGB pixels.
  *   Known limit: an inline image mask keeps its compressed bytes (a mask has no metadata format, but its bytes stay).
- *   clean stops the job (unsupported_file) for: a JPEG or JPEG 2000 inline image mask, a dictionary key <inline>,
+ *   clean stops the job (unsupported_file) for: an encrypted file with a /Crypt filter on a stream that is not XMP
+ *   (MuPDF would encrypt that stream again, so it gets damaged), an encrypted result in which a stream that is not
+ *   an attachment still has a /Crypt filter (also XMP: the last check cannot read it), a JPEG or JPEG 2000 inline
+ *   image mask, a dictionary key <inline>,
  *   objects nested more than 256 levels deep, a page outside the page tree with more than one content part, a result with an EXIF, XMP or IPTC marker
  *   that the last check finds, and a stream of the result that MuPDF cannot decode without a warning (also a
  *   warning after all the data, for example a wrong zlib checksum: fail closed).
  *   The last check reads the result: the raw bytes of each stream that is not an attachment, the decoded bytes of
- *   streams with only filters without loss (Flate, LZW, ASCIIHex, ASCII85, RunLength), and the JPEG or JPEG 2000
- *   data of an image behind such filters. Its limits: it does not decode the pixels of images, so it does not
- *   search encoded inline images inside a kept data stream, nor the padding bits of raw images below 8 bits.
- *   file_too_large: an inline image over 100 M pixels, inline images over 400 MB of pixels in total, more than
- *   1 GB of memory for MuPDF, or a stream of the result over 256 MB of memory to decode (MuPDF reserves 3 times
- *   the compressed size of Flate) or a compression bomb. The limit for each stream of the last check can stop
- *   inline images below the 400 MB total (their raw pixels are in content streams).
+ *   the streams that are not images and have only filters without loss (Flate, LZW, ASCIIHex, ASCII85, RunLength),
+ *   and of an image only the JPEG or JPEG 2000 data behind such filters. Its limits: it does not decode the pixels
+ *   of images, so it does not search encoded inline images inside a kept data stream, nor the padding bits of raw
+ *   images below 8 bits.
+ *   A form or an appearance without /Resources that places with different resources share gets one copy for each.
+ *   file_too_large:
+ *   - An inline image that clean decodes and writes again: over 100 M pixels, or over 400 MB of pixels in total
+ *     for the file. Raw inline images in a device color space and inline image masks keep their bytes, so these
+ *     two limits do not apply to them.
+ *   - The rewrite of the content: more than 1 GB of memory for MuPDF, or more than 256 MB of copied streams.
+ *   - The last check: more than 256 MB of memory to read one stream of the result (raw or decoded; MuPDF reserves
+ *     3 times the compressed size of Flate), or a compression bomb. This limit applies to each stream that the
+ *     check reads, also a large raw image XObject or a content stream with large raw inline images.
  *   Other known limits: an empty marked sequence (/Span <</MCID n>> BDC EMC) goes, because the filter writes a tag
  *   only when content follows; the structure tree then points to a missing MCID. Tags with content stay.
  *   One object under more than 256 different names stops the job (unsupported_file), also in a valid file.
  *   Forms in forms can make the filter run very long; the time limit of the job then stops it.
  * restrict: print(no,yes) copy(no,yes) edit(no,yes) owner_password* (not for locked files or files with restrictions). The file opens without a password. unlock with the owner password removes the restrictions.
+ *   merge, protect and restrict write a new encryption, so the owner password of an input does not stay. They refuse a
+ *   file with restrictions (error "restricted"), also a locked file with restrictions, which inspect cannot
+ *   examine without its password. inspect does not offer them for a file that it knows has restrictions: unlock
+ *   first (a chain unlock -> merge -> restrict works).
  * Presets (names in the language of the system at the first start): "Listo para mandar" merge + compress,
  * "Fotos a PDF liviano" image_to_pdf + compress (level high), "Compartir sin rastros" clean + compress, "Confidencial" clean + protect.
  *

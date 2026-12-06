@@ -138,16 +138,21 @@ fn answer(request: Request) -> Result<Value> {
             json!(run.names)
         }
         Request::Locked { paths } => {
-            // Locked, and restricted (it opens without a password, but it has restrictions).
+            // Locked, restricted (it opens without a password, but it has restrictions), and no copy.
             let state = |path: &String| {
                 let pdf = PdfDocument::open(path)?;
                 let locked = pdf.needs_password()?;
-                Ok::<_, mupdf::Error>((locked, !locked && !pdf.permissions().is_all()))
+                let permissions = pdf.permissions();
+                Ok::<_, mupdf::Error>((
+                    locked,
+                    !locked && !permissions.is_all(),
+                    !locked && !permissions.contains(Permission::COPY),
+                ))
             };
             json!(
                 paths
                     .iter()
-                    .map(|path| state(path).unwrap_or((false, false)))
+                    .map(|path| state(path).unwrap_or((false, false, false)))
                     .collect::<Vec<_>>()
             )
         }
@@ -269,6 +274,20 @@ fn groups(text: &str, count: usize) -> Result<Vec<Vec<Page>>> {
     parse_pages(text)
         .filter(|groups| groups.iter().flatten().all(|page| page.number <= count))
         .ok_or(ErrorCode::InvalidOption.into())
+}
+
+/// merge, protect and restrict write a new encryption, so the owner password of the input does not stay.
+/// An input with restrictions would keep them with an owner password that nobody knows: the user must
+/// unlock it first (with the open password or the owner password; unlock removes the restrictions).
+fn refuse_restrictions(pdf: &PdfDocument) -> Result<()> {
+    if pdf.permissions().is_all() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            ErrorCode::Restricted,
+            "restrictions of the input",
+        ))
+    }
 }
 
 /// An empty PDF with the passwords and the restrictions of the input, if it has them.
@@ -516,6 +535,8 @@ impl Run<'_> {
 
     /// Saves the PDF and opens it again to examine it. Keep: the passwords and the restrictions of the input stay.
     /// A new encryption gets `permissions` and `owner`.
+    /// ponytail: MuPDF does not decrypt a stream with the Identity crypt filter, and encrypts it again at each
+    /// save, so the tools other than clean can damage such a stream (known before; clean refuses these files).
     fn save(
         &self,
         pdf: &PdfDocument,
@@ -605,7 +626,6 @@ impl Run<'_> {
     fn merge(&mut self) -> Result<()> {
         let mut result = PdfDocument::new();
         let mut protected = false;
-        let mut permissions = Permission::all();
         let mut outlines = Vec::new();
         let images = self.folder.join("image").to_string_lossy().into_owned();
         for (index, input) in self.job.inputs.iter().enumerate() {
@@ -617,7 +637,7 @@ impl Run<'_> {
                 open_to_change(input, self.job.password.as_deref())?
             };
             protected |= locked;
-            permissions &= pdf.permissions();
+            refuse_restrictions(&pdf)?;
             let pages = groups("", count(&pdf)?)?.concat();
             let mut source = Source::new(pdf)?;
             outlines.extend(source.copy(&mut result, &pages)?);
@@ -627,12 +647,18 @@ impl Run<'_> {
         set_outlines(&mut result, &outlines)?;
         let target = self.create(&self.job.inputs[0], None, "pdf")?;
         let password = self.job.password.as_deref().filter(|_| protected);
-        let encryption = if protected || !permissions.is_all() {
+        let encryption = if protected {
             Encryption::Aes256
         } else {
             Encryption::None
         };
-        self.save(&result, &target, encryption, password, (permissions, None))
+        self.save(
+            &result,
+            &target,
+            encryption,
+            password,
+            (Permission::all(), None),
+        )
     }
 
     fn one(&mut self, index: usize, input: &str) -> Result<()> {
@@ -656,7 +682,7 @@ impl Run<'_> {
         if job.tool == "clean" {
             // The rewrite of a large file gives no progress.
             ask_more_time(count(&pdf)?);
-            pdf = self.rewrite_content(&pdf, job.password.as_deref().filter(|_| locked))?;
+            pdf = self.rewrite_content(&mut pdf, job.password.as_deref().filter(|_| locked))?;
         }
         if job.tool == "unlock" && !locked {
             // A file with restrictions: the password is the owner password, which removes them.
@@ -748,16 +774,11 @@ impl Run<'_> {
                 pdf.rewrite_images(dpi + dpi / 5, dpi, quality)?;
             }
             "protect" => {
+                refuse_restrictions(&pdf)?;
                 (encryption, password) = (Encryption::Aes256, Some(job.option("new_password")))
             }
             "restrict" => {
-                // A new owner password must not remove the restrictions of another person.
-                if !permissions.is_all() {
-                    return Err(Failure::new(
-                        ErrorCode::UnsupportedFile,
-                        "restrictions of the input",
-                    ));
-                }
+                refuse_restrictions(&pdf)?;
                 let yes = |id| job.option(id) == "yes";
                 permissions = Permission::ACCESSIBILITY;
                 for (id, allows) in [
@@ -797,7 +818,7 @@ impl Run<'_> {
             let checked = (|| {
                 let (result, _) = open(&target, password)?;
                 ask_more_time(count(&result)?);
-                let decode = clean::metadata_in_raw(&result)?;
+                let decode = clean::streams_to_check(&result)?;
                 drop(result);
                 inline::check_decoded(&target, password, &decode)
             })();
@@ -816,7 +837,11 @@ impl Run<'_> {
     /// MuPDF writes all the content streams again, with new data for each inline image: first the pages with
     /// their comments and fields, then each other stream that has a content role or no known role.
     /// The encryption and the restrictions must stay, also of a file without a password.
-    fn rewrite_content(&self, pdf: &PdfDocument, password: Option<&str>) -> Result<PdfDocument> {
+    fn rewrite_content(
+        &self,
+        pdf: &mut PdfDocument,
+        password: Option<&str>,
+    ) -> Result<PdfDocument> {
         let path = |name: &str| self.folder.join(name).to_string_lossy().into_owned();
         let (pages, streams) = (path("content.pdf"), path("streams.pdf"));
         let encryption = |pdf: &PdfDocument| -> Result<(bool, u32)> {
@@ -826,6 +851,12 @@ impl Run<'_> {
             ))
         };
         let before = encryption(pdf)?;
+        if clean::has_crypt_filter(pdf)? {
+            return Err(Failure::new(
+                ErrorCode::UnsupportedFile,
+                "content (crypt filter)",
+            ));
+        }
         // The callback of MuPDF names each inline image "<inline>". An XObject with this name would look the same.
         if clean::has_inline_name(pdf)? {
             return Err(Failure::new(
@@ -836,10 +867,9 @@ impl Run<'_> {
         // The first pass reads a copy of the document that open_to_change loaded fully, not the input:
         // a repair during the first pass could drop its own work (pdf_forget_xref in pdf-repair.c).
         // An appearance without /Resources gets the resources that a viewer uses for it, so the filter keeps
-        // its fonts and images. The input file does not change: this is the loaded copy.
-        for (mut stream, resources) in clean::appearance_resources(pdf)? {
-            stream.dict_put("Resources", resources)?;
-        }
+        // its fonts and images. A stream that places with different resources share gets one copy for each.
+        // The input file does not change: this is the loaded copy.
+        clean::give_resources(pdf)?;
         let loaded = path("loaded.pdf");
         let mut options = PdfWriteOptions::default();
         options.set_encryption(Encryption::Keep);

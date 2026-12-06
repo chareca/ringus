@@ -20,6 +20,8 @@ pub enum ErrorCode {
     InvalidOption,
     CannotWrite,
     MissingProgram,
+    /// The file has restrictions, and the tool writes a new encryption: unlock the file first.
+    Restricted,
     Cancelled,
     Internal,
 }
@@ -83,6 +85,7 @@ pub enum Kind {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileInfo {
     pub path: String,
     pub kind: Kind,
@@ -90,6 +93,9 @@ pub struct FileInfo {
     /// The file opens without a password, but it has restrictions. The owner password removes them (unlock).
     #[serde(skip)]
     pub restricted: bool,
+    /// The file opens without a password, and its restrictions do not permit copies. pdf_to_image ignores
+    /// this restriction; the user gets a notice. False for a locked file: inspect cannot know.
+    pub no_copy: bool,
     /// An image that clean cannot clean: GIF, TIFF or BMP.
     #[serde(skip)]
     pub other_image: bool,
@@ -150,6 +156,9 @@ pub const MAX_NAME: usize = 60;
 pub const MAX_VALUE: usize = 1000;
 /// These tools are only the last step of a chain.
 const LAST: [&str; 3] = ["protect", "restrict", "to_markdown"];
+/// These tools write a new encryption: the owner password of the input does not stay. A file with
+/// restrictions would keep them with an owner password that nobody knows, so these tools refuse it (unlock first).
+const NEW_ENCRYPTION: [&str; 3] = ["merge", "protect", "restrict"];
 const MAX_BYTES: u64 = 2 << 30;
 const MAX_PAGES: usize = 100_000;
 
@@ -446,10 +455,12 @@ impl State {
             None => true,
             // unlock: a locked file, or a file with restrictions.
             Some(true) => self.locked || self.restricted,
-            // restrict does not replace the restrictions of another person.
-            Some(false) => !self.locked && !(tool.id == "restrict" && self.restricted),
+            Some(false) => !self.locked,
         };
-        tool.accepts.contains(&self.kind) && lock && !(tool.id == "clean" && self.other_image)
+        tool.accepts.contains(&self.kind)
+            && lock
+            && !(self.restricted && NEW_ENCRYPTION.contains(&tool.id))
+            && !(tool.id == "clean" && self.other_image)
     }
 }
 
@@ -538,10 +549,8 @@ impl Files {
                 .collect();
             self.count = match tool.id {
                 _ if tool.joins => {
-                    let mut joined = State::new(made, kinds.iter().any(|file| file.locked));
-                    joined.restricted =
-                        made == Kind::Pdf && kinds.iter().any(|file| file.restricted);
-                    kinds = vec![joined];
+                    // A joined file has no restrictions: merge refuses them.
+                    kinds = vec![State::new(made, kinds.iter().any(|file| file.locked))];
                     (1, 1)
                 }
                 "split" => match options.get(index) {

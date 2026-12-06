@@ -770,8 +770,9 @@ fn decode_limits() -> (usize, usize) {
     (MAX_DECODED_BYTES, MIN_BOMB)
 }
 
-/// A stream for the last check. `prefix`: an image with filters without loss before DCTDecode or
-/// JPXDecode; the check decodes only these filters, and searches the JPEG or JPEG 2000 data.
+/// A stream for the last check. `prefix`: the check decodes only this number of first filters. An image
+/// with filters without loss before DCTDecode or JPXDecode gives the JPEG or JPEG 2000 data. Zero gives
+/// the raw bytes.
 pub struct Decode {
     pub number: i32,
     pub prefix: Option<usize>,
@@ -919,9 +920,12 @@ fn the_check_reads_the_jpeg_data_of_an_image() {
     std::fs::write(&path, pdf).unwrap();
     let path_text = path.to_str().unwrap();
     let document = mupdf::pdf::PdfDocument::open(path_text).unwrap();
-    let decode = crate::clean::metadata_in_raw(&document).unwrap();
-    assert_eq!(decode.len(), 1);
-    assert_eq!((decode[0].number, decode[0].prefix), (5, Some(1)));
+    let decode = crate::clean::streams_to_check(&document).unwrap();
+    let decode_list: Vec<_> = decode
+        .iter()
+        .map(|item| (item.number, item.prefix))
+        .collect();
+    assert_eq!(decode_list, [(5, Some(1)), (5, Some(0))]);
     let result = check_decoded(path_text, None, &decode);
     std::fs::remove_file(&path).unwrap();
     assert_eq!(

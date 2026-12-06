@@ -1,11 +1,13 @@
 //! Removes the metadata of PDF files and photos. The pages and the pixels stay, without a new encoding.
+//! clean refuses an encrypted PDF with a /Crypt filter on a stream that is not XMP (has_crypt_filter), and
+//! an encrypted result that still has a /Crypt stream (streams_to_check).
 
 use mupdf::{
     Buffer,
     pdf::{PdfDocument, PdfObject},
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
     tools::{ErrorCode, Failure},
@@ -414,10 +416,165 @@ fn resolve(pdf: &PdfDocument, number: i32) -> Result<Option<PdfObject>> {
         .map_err(|_| Failure::new(ErrorCode::UnsupportedFile, "content (object)"))
 }
 
-/// The appearance streams without /Resources, with the resources that a viewer uses for them: /DR of the
-/// form for a field, the resources of the page for another annotation that one page lists.
-/// ponytail: an annotation that several pages list gets no resources (the filter then has none).
-pub fn appearance_resources(pdf: &PdfDocument) -> Result<Vec<(PdfObject, PdfObject)>> {
+/// Gives each content stream without /Resources the resources that a viewer uses for it, before the
+/// first pass. MuPDF filters such a stream with the resources of its first use and writes the result
+/// into the stream, with the resources of that use. So a stream that places with different resources
+/// share gets one copy for each set of resources.
+/// - An appearance: /DR of the form for a field, the resources of the page for another annotation that
+///   one page lists. ponytail: an annotation that several pages list gets no resources.
+/// - A form in an /XObject map: the resources dictionary that lists it.
+///   ponytail: a group of a soft mask or a pattern without /Resources keeps the resources of its first use.
+pub fn give_resources(pdf: &mut PdfDocument) -> Result<()> {
+    let mut copies = Copies::default();
+    // The text of each set of resources goes one time into `contexts`; the maps use its index.
+    let mut contexts = Contexts::default();
+    // The appearances. For each stream and set of resources: its copy (None: the stream).
+    let mut streams: HashMap<(i32, u32), Option<i32>> = HashMap::new();
+    let mut first: HashSet<i32> = HashSet::new();
+    let (mut annots, looks) = appearances(pdf)?;
+    for look in looks {
+        let mut stream = look.stream;
+        if !stream.is_indirect()? {
+            stream.dict_put("Resources", look.resources)?;
+            continue;
+        }
+        let number = stream.as_indirect()?;
+        let context = contexts.id(&look.resources, &mut copies)?;
+        if first.insert(number) {
+            streams.insert((number, context), None);
+            stream.dict_put("Resources", look.resources)?;
+            continue;
+        }
+        let copy = match streams.get(&(number, context)) {
+            Some(None) => continue,
+            Some(Some(copy)) => pdf.new_indirect(*copy, 0)?,
+            None => {
+                let mut copy = copies.copy(pdf, &stream)?;
+                copy.dict_put("Resources", look.resources)?;
+                streams.insert((number, context), Some(copy.as_indirect()?));
+                copy
+            }
+        };
+        // The annotation gets its own /AP (and state dictionary), so the other annotations do not change.
+        let annot = &mut annots[look.annot];
+        let mut looks = annot
+            .get_dict("AP")?
+            .ok_or_else(|| Failure::new(ErrorCode::Internal, "content (appearance)"))?
+            .copy_dict()?;
+        match look.state {
+            Some(state) => {
+                let mut states = looks
+                    .get_dict(look.key.clone())?
+                    .ok_or_else(|| Failure::new(ErrorCode::Internal, "content (appearance)"))?
+                    .copy_dict()?;
+                states.dict_put(state, copy)?;
+                looks.dict_put(look.key, states)?;
+            }
+            None => looks.dict_put(look.key, copy)?,
+        }
+        annot.dict_put("AP", looks)?;
+    }
+    // The forms: for each form without /Resources, each resources dictionary that lists it, in the
+    // sequence of the file.
+    let count = pdf.count_objects()? as i32;
+    let mut forms: BTreeMap<i32, (Vec<u32>, HashSet<u32>)> = BTreeMap::new();
+    let mut walk = |value: &mut PdfObject| -> Result<()> {
+        let found = forms_without_resources(value)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let context = contexts.id(value, &mut copies)?;
+        for (_, form) in found {
+            let (sequence, uses) = forms.entry(form).or_default();
+            if uses.insert(context) {
+                sequence.push(context);
+            }
+        }
+        Ok(())
+    };
+    for number in 1..count {
+        if let Some(mut value) = resolve(pdf, number)? {
+            each_resources(&mut value, &mut walk, 0)?;
+        }
+    }
+    forms.retain(|_, (sequence, _)| sequence.len() > 1);
+    if forms.is_empty() {
+        return Ok(());
+    }
+    // The first set of resources keeps the form. Each other set gets a copy.
+    let mut made: HashMap<(i32, u32), i32> = HashMap::new();
+    for (form, (sequence, _)) in &forms {
+        let original = pdf.new_indirect(*form, 0)?;
+        for context in &sequence[1..] {
+            let copy = copies.copy(pdf, &original)?;
+            made.insert((*form, *context), copy.as_indirect()?);
+        }
+    }
+    let target: &PdfDocument = pdf;
+    let mut change = |value: &mut PdfObject| -> Result<()> {
+        let found = forms_without_resources(value)?;
+        if !found.iter().any(|(_, form)| forms.contains_key(form)) {
+            return Ok(());
+        }
+        let context = contexts.id(value, &mut copies)?;
+        let mut changes = Vec::new();
+        for (name, form) in found {
+            if let Some(copy) = made.get(&(form, context)) {
+                changes.push((name, *copy));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // The map gets its own copy: other resources can share it.
+        let mut map = value
+            .get_dict("XObject")?
+            .ok_or_else(|| Failure::new(ErrorCode::Internal, "content (form)"))?
+            .copy_dict()?;
+        for (name, copy) in changes {
+            map.dict_put(name, target.new_indirect(copy, 0)?)?;
+        }
+        value.dict_put("XObject", map)?;
+        Ok(())
+    };
+    for number in 1..count {
+        if let Some(mut value) = resolve(pdf, number)? {
+            each_resources(&mut value, &mut change, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// The sets of resources: each text one time, with its index. The texts count in the byte limit of the copies.
+#[derive(Default)]
+struct Contexts(HashMap<String, u32>);
+
+impl Contexts {
+    /// The index of a set of resources. Two dictionaries with the same text give the same result.
+    fn id(&mut self, resources: &PdfObject, copies: &mut Copies) -> Result<u32> {
+        let text = resources
+            .resolve()?
+            .map(|resources| resources.to_string())
+            .unwrap_or_default();
+        let next = self.0.len() as u32;
+        if !self.0.contains_key(&text) {
+            copies.charge(text.len())?;
+        }
+        Ok(*self.0.entry(text).or_insert(next))
+    }
+}
+
+/// An appearance stream without /Resources: its annotation, its place in /AP, and its resources.
+struct Look {
+    /// The index of the annotation in the list of annotations.
+    annot: usize,
+    key: PdfObject,
+    state: Option<PdfObject>,
+    stream: PdfObject,
+    resources: PdfObject,
+}
+
+fn appearances(pdf: &PdfDocument) -> Result<(Vec<PdfObject>, Vec<Look>)> {
     let form = pdf.catalog()?.get_dict("AcroForm")?;
     let fields = form.map(|form| form.get_dict("DR")).transpose()?.flatten();
     // The annotations of the pages: the number of pages that list each one, and the resources of the last.
@@ -451,6 +608,7 @@ pub fn appearance_resources(pdf: &PdfDocument) -> Result<Vec<(PdfObject, PdfObje
         annots.push((pdf.new_indirect(number, 0)?, resources));
     }
     let mut found = Vec::new();
+    let mut handles = Vec::new();
     for (annot, page) in annots {
         let widget = name(&annot, "Subtype")?.as_deref() == Some("Widget");
         let Some(resources) = (if widget { fields.clone() } else { page }) else {
@@ -460,23 +618,161 @@ pub fn appearance_resources(pdf: &PdfDocument) -> Result<Vec<(PdfObject, PdfObje
             continue;
         };
         for index in 0..looks.dict_len()? as i32 {
-            let Some(look) = looks.get_dict_val(index)? else {
+            let (Some(key), Some(look)) = (looks.get_dict_key(index)?, looks.get_dict_val(index)?)
+            else {
                 continue;
             };
-            let mut streams = vec![look.clone()];
+            let mut streams = vec![(None, look.clone())];
             if !look.is_stream()? && look.is_dict()? {
-                streams = (0..look.dict_len()? as i32)
-                    .filter_map(|index| look.get_dict_val(index).transpose())
-                    .collect::<std::result::Result<_, mupdf::Error>>()?;
+                streams = Vec::new();
+                for index in 0..look.dict_len()? as i32 {
+                    if let (Some(state), Some(stream)) =
+                        (look.get_dict_key(index)?, look.get_dict_val(index)?)
+                    {
+                        streams.push((Some(state), stream));
+                    }
+                }
             }
-            for stream in streams {
+            for (state, stream) in streams {
                 if stream.is_stream()? && stream.get_dict("Resources")?.is_none() {
-                    found.push((stream, resources.clone()));
+                    found.push(Look {
+                        annot: handles.len(),
+                        key: key.clone(),
+                        state,
+                        stream,
+                        resources: resources.clone(),
+                    });
                 }
             }
         }
+        handles.push(annot);
+    }
+    Ok((handles, found))
+}
+
+/// Each dictionary with an /XObject map in a value and its direct values.
+fn each_resources(
+    value: &mut PdfObject,
+    found: &mut impl FnMut(&mut PdfObject) -> Result<()>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(Failure::new(ErrorCode::UnsupportedFile, "content (depth)"));
+    }
+    if depth > 0 && value.is_indirect()? {
+        return Ok(());
+    }
+    if value.is_array()? {
+        for index in 0..value.len()? as i32 {
+            if let Some(mut item) = value.get_array(index)? {
+                each_resources(&mut item, found, depth + 1)?;
+            }
+        }
+    } else if value.is_dict()? {
+        if value
+            .get_dict("XObject")?
+            .is_some_and(|map| map.is_dict().unwrap_or(false))
+        {
+            found(value)?;
+        }
+        for index in 0..value.dict_len()? as i32 {
+            if let Some(mut item) = value.get_dict_val(index)? {
+                each_resources(&mut item, found, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The forms without /Resources of the /XObject map of a resources dictionary: name and number.
+fn forms_without_resources(resources: &PdfObject) -> Result<Vec<(PdfObject, i32)>> {
+    let mut found = Vec::new();
+    let Some(map) = resources.get_dict("XObject")? else {
+        return Ok(found);
+    };
+    for index in 0..map.dict_len()? as i32 {
+        let (Some(key), Some(form)) = (map.get_dict_key(index)?, map.get_dict_val(index)?) else {
+            continue;
+        };
+        if form.is_indirect()?
+            && form.is_stream()?
+            && name(&form, "Subtype")?.as_deref() == Some("Form")
+            && form.get_dict("Resources")?.is_none()
+        {
+            found.push((key, form.as_indirect()?));
+        }
     }
     Ok(found)
+}
+
+/// The limits of the copies of give_resources: bytes (data and dictionaries) and number.
+const MAX_COPIED_BYTES: usize = 256 << 20;
+const MAX_COPIES: usize = 10_000;
+
+/// The copies of give_resources, with their limits. The tests can make the limits smaller.
+struct Copies {
+    bytes: usize,
+    count: usize,
+    max_bytes: usize,
+    max_count: usize,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        let (mut max_bytes, mut max_count) = (MAX_COPIED_BYTES, MAX_COPIES);
+        #[cfg(debug_assertions)]
+        {
+            let read = |name| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+            };
+            max_bytes = read("RINGUS_COPY_BYTES").unwrap_or(max_bytes);
+            max_count = read("RINGUS_COPY_COUNT").unwrap_or(max_count);
+        }
+        Self {
+            bytes: 0,
+            count: 0,
+            max_bytes,
+            max_count,
+        }
+    }
+}
+
+impl Copies {
+    /// Counts bytes in the limit.
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.max_bytes {
+            return Err(Failure::new(ErrorCode::FileTooLarge, "content (copies)"));
+        }
+        Ok(())
+    }
+
+    /// A new stream with the dictionary and the raw data of a stream.
+    fn copy(&mut self, pdf: &mut PdfDocument, stream: &PdfObject) -> Result<PdfObject> {
+        let too_large = || Failure::new(ErrorCode::FileTooLarge, "content (copies)");
+        self.count += 1;
+        let dict = stream.copy_dict()?;
+        self.bytes += dict.to_string().len();
+        // The length before the read: the read reserves it. The data can be longer (MuPDF finds endstream).
+        let length = stream
+            .get_dict("Length")?
+            .filter(|length| length.is_int().unwrap_or(false))
+            .map(|length| length.as_int())
+            .transpose()?
+            .unwrap_or(0)
+            .max(0) as usize;
+        if self.count > self.max_count || self.bytes.saturating_add(length) > self.max_bytes {
+            return Err(too_large());
+        }
+        let data = stream.read_raw_stream()?;
+        self.bytes += data.len();
+        if self.bytes > self.max_bytes {
+            return Err(too_large());
+        }
+        Ok(pdf.add_stream(&Buffer::from_copied_bytes(&data)?, Some(&dict), true)?)
+    }
 }
 
 /// Markers of photo metadata: EXIF, XMP (two forms) and IPTC (Photoshop).
@@ -501,30 +797,30 @@ const PLAIN_FILTERS: [&[u8]; 10] = [
     b"RL",
 ];
 
-/// The last check of clean, independent of the roles: true if a stream of the result has a marker of photo
-/// metadata. Attachments stay as they are, so their streams are not searched.
+/// The streams for the last check of clean, independent of the roles. The check searches them for markers
+/// of photo metadata. Attachments stay as they are, so their streams are not searched.
 ///
-/// This function searches the raw bytes. The result is the list of streams whose decoded bytes the caller
-/// must also search (filters without loss, not images).
-pub fn metadata_in_raw(pdf: &PdfDocument) -> Result<Vec<crate::inline::Decode>> {
+/// The list has the decoded bytes of the streams with filters without loss (not images), the JPEG or
+/// JPEG 2000 data of images, and then the raw bytes of all the streams.
+pub fn streams_to_check(pdf: &PdfDocument) -> Result<Vec<crate::inline::Decode>> {
     let mut attachments = HashSet::new();
     for number in 1..pdf.count_objects()? as i32 {
         if let Some(value) = resolve(pdf, number)? {
             find_attachments(&value, &mut attachments, 0)?;
         }
     }
-    let mut decode = Vec::new();
+    let encrypted = pdf.trailer()?.get_dict("Encrypt")?.is_some();
+    let (mut decode, mut raw) = (Vec::new(), Vec::new());
     for number in 1..pdf.count_objects()? as i32 {
         let object = pdf.new_indirect(number, 0)?;
         if attachments.contains(&number) || !object.is_stream()? {
             continue;
         }
-        if has_marker(&object.read_raw_stream()?) {
-            return Err(Failure::new(
-                ErrorCode::UnsupportedFile,
-                "metadata after clean",
-            ));
-        }
+        // The raw bytes: no filter. The check reads them with its memory and size limits.
+        raw.push(crate::inline::Decode {
+            number,
+            prefix: Some(0),
+        });
         let image = name(&object, "Subtype")?.as_deref() == Some("Image");
         let mut filters = Vec::new();
         match object.get_dict("Filter")? {
@@ -542,6 +838,13 @@ pub fn metadata_in_raw(pdf: &PdfDocument) -> Result<Vec<crate::inline::Decode>> 
             } else {
                 Vec::new()
             });
+        }
+        // MuPDF does not decrypt a stream with a /Crypt filter, so the check cannot read its bytes.
+        if encrypted && names.iter().any(|name| name == b"Crypt") {
+            return Err(Failure::new(
+                ErrorCode::UnsupportedFile,
+                "metadata check (crypt filter)",
+            ));
         }
         let plain = |names: &[Vec<u8>]| {
             names
@@ -568,6 +871,8 @@ pub fn metadata_in_raw(pdf: &PdfDocument) -> Result<Vec<crate::inline::Decode>> 
             });
         }
     }
+    // The raw reads come last: each read removes filters of its stream in the session of the check.
+    decode.extend(raw);
     Ok(decode)
 }
 
@@ -613,6 +918,28 @@ fn find_attachments(value: &PdfObject, found: &mut HashSet<i32>, depth: usize) -
         }
     }
     Ok(())
+}
+
+/// True if an encrypted file has a stream with a /Crypt filter, other than an XMP stream (clean deletes the
+/// XMP of the catalog; the last check refuses a /Crypt stream that stays, with any /Type).
+/// MuPDF does not decrypt such a stream when it reads it, and encrypts it again at each save. So the data
+/// of the stream gets damaged, and the last check cannot read its metadata: clean refuses the file.
+pub fn has_crypt_filter(pdf: &PdfDocument) -> Result<bool> {
+    if pdf.trailer()?.get_dict("Encrypt")?.is_none() {
+        return Ok(false);
+    }
+    for number in 1..pdf.count_objects()? as i32 {
+        let object = pdf.new_indirect(number, 0)?;
+        if !object.is_stream()? || name(&object, "Type")?.as_deref() == Some("Metadata") {
+            continue;
+        }
+        for filter in items_or_one(object.get_dict("Filter")?)? {
+            if filter.is_name()? && filter.as_name()? == b"Crypt" {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// True if a dictionary has the key "<inline>". MuPDF gives this name to inline images.

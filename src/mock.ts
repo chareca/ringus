@@ -1,5 +1,6 @@
 // Development only: the commands of Rust for a normal browser. The file name selects the result:
-// "protegido" needs the password 1234 ("protegido2": 5678), "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
+// "protegido" needs the password 1234 ("protegido2": 5678), "restringido" has restrictions (inspect does not see them in a
+// locked file, as in Rust), "nocopia" has restrictions without copies (noCopy, only when it is not locked), "roto" is damaged, "lectura" cannot write, "lento" takes a long time.
 // "tarde" has a slow inspection, a slow start of its task and a slow handoff. "hojas" has a slow page count.
 // The address "/?tarde" has a slow list of tools.
 // "sinprograma" does not find markitdown. "unavez" has a first preview that fails. A ring with "tarde" in its name saves and deletes slowly. "soloring" gets no tools, only rings (a state of the mini window).
@@ -43,10 +44,21 @@ function check(path: string, password?: string): ErrorCode | undefined {
   return path.includes("roto") ? "damaged_file" : undefined;
 }
 
-function info(path: string): FileInfo {
+/** A file of a step. restricted: as State in tools.rs. Rust does not send it. */
+type State = FileInfo & { restricted: boolean };
+
+/** seeAll: the file is open (run), so its restrictions are known also when it is locked. */
+function info(path: string, seeAll = false): State {
   const type = path.split(".").pop()!.toLowerCase();
-  return { path, kind: type === "pdf" ? "pdf" : ["jpg", "png"].includes(type) ? "image" : ["docx", "xlsx", "html"].includes(type) ? "document" : "unsupported", locked: path.includes("protegido") };
+  const kind = type === "pdf" ? "pdf" : ["jpg", "png"].includes(type) ? "image" : ["docx", "xlsx", "html"].includes(type) ? "document" : "unsupported";
+  const locked = path.includes("protegido");
+  const pdf = kind === "pdf";
+  const restricted = pdf && (path.includes("restringido") || path.includes("nocopia")) && (seeAll || !locked);
+  return { path, kind, locked, noCopy: pdf && !locked && path.includes("nocopia"), restricted };
 }
+
+/** These tools write a new encryption, so they refuse a file with restrictions (NEW_ENCRYPTION in tools.rs). */
+const NEW_ENCRYPTION = ["merge", "protect", "restrict"];
 
 /** The rules of src-tauri/src/tools.rs, in the same order. */
 const RULES: { id: string; kinds?: FileInfo["kind"][]; locked?: boolean; min?: number; max?: number }[] = [
@@ -66,9 +78,13 @@ const RULES: { id: string; kinds?: FileInfo["kind"][]; locked?: boolean; min?: n
   { id: "clean", kinds: ["pdf", "image"] },
   { id: "restrict", locked: false },
 ];
-const fitting = (files: FileInfo[]) =>
-  RULES.filter(({ kinds = ["pdf"], locked, min = 1, max = Infinity }) =>
-    files.length >= min && files.length <= max && files.every((file) => kinds.includes(file.kind) && (locked ?? file.locked) === file.locked),
+const fitting = (files: State[]) =>
+  RULES.filter(({ id, kinds = ["pdf"], locked, min = 1, max = Infinity }) =>
+    files.length >= min && files.length <= max && files.every((file) =>
+      kinds.includes(file.kind)
+      // unlock: a locked file, or a file with restrictions.
+      && (locked === undefined || (locked ? file.locked || file.restricted : !file.locked))
+      && !(file.restricted && NEW_ENCRYPTION.includes(id))),
   ).map((rule) => rule.id);
 
 const LAST = ["protect", "restrict", "to_markdown"];
@@ -84,17 +100,19 @@ function inOrder(steps: string[]) {
 }
 
 /** The files after a step. A tool that joins makes one PDF. Clean keeps the kind. */
-function after(files: FileInfo[], step: string): FileInfo[] {
+function after(files: State[], step: string): State[] {
   const made = step === "pdf_to_image" ? "image" : step === "to_markdown" ? "unsupported" : "pdf";
-  const next = files.map((file): FileInfo => {
+  const next = files.map((file): State => {
     const kind = step === "clean" ? file.kind : made;
-    return { ...file, kind, locked: (file.locked && kind === "pdf" && step !== "unlock") || step === "protect" };
+    const pdf = kind === "pdf" && step !== "unlock";
+    return { ...file, kind, locked: (file.locked && pdf) || step === "protect", restricted: (file.restricted && pdf) || step === "restrict" };
   });
-  return tools.find((item) => item.id === step)?.joins ? [{ path: "joined.pdf", kind: made, locked: next.some((file) => file.locked) }] : next;
+  // A joined file has no restrictions: merge refuses them.
+  return tools.find((item) => item.id === step)?.joins ? [{ path: "joined.pdf", kind: made, locked: next.some((file) => file.locked), noCopy: false, restricted: false }] : next;
 }
 
 /** The files after the steps, or null: a step does not fit. */
-function through(files: FileInfo[], steps: string[]) {
+function through(files: State[], steps: string[]) {
   for (const step of steps) {
     if (!fitting(files).includes(step)) return null;
     files = after(files, step);
@@ -108,11 +126,13 @@ function through(files: FileInfo[], steps: string[]) {
  */
 export function nextTools(paths: string[], steps: string[]): string[] | null {
   if (!inOrder(steps)) return null;
-  const files = paths.length ? through(paths.map(info), steps) : [];
+  const files = paths.length ? through(paths.map((path) => info(path)), steps) : [];
   if (!files) return null;
   if (steps.length >= MAX_STEPS || LAST.includes(steps.at(-1) ?? "")) return [];
-  const ids = paths.length ? fitting(files) : RULES.map((rule) => rule.id);
-  return ids.filter((id) => inOrder([...steps, id]));
+  const ids = (paths.length ? fitting(files) : RULES.map((rule) => rule.id)).filter((id) => inOrder([...steps, id]));
+  // For a file with restrictions, unlock is possible, but it is not the most probable tool.
+  if (paths.length && ids[0] === "unlock" && !paths.some((path) => info(path).locked)) ids.push(ids.shift()!);
+  return ids;
 }
 
 // As in src-tauri/src/rings.rs: the default options, and a strong compression for the photos.
@@ -154,10 +174,13 @@ export const mock: Backend = {
   },
   async inspect(paths) {
     if (paths.length > 1000) return fail("unsupported_file");
-    const files = paths.map(info);
+    const files = paths.map((path): FileInfo => {
+      const { restricted: _, ...file } = info(path);
+      return file; // Rust does not send the restrictions.
+    });
     if (paths.some((path) => path.includes("tarde"))) await wait(700);
     console.info("inspected", paths.map((path) => path.split("/").pop()).join(" ")); // The tests wait for it.
-    return { files, tools: files.length && !paths.some((path) => path.includes("soloring")) ? fitting(files) : [], rings: files.length ? rings().filter((ring) => fits(paths, ring)).map((ring) => ring.id) : [] };
+    return { files, tools: files.length && !paths.some((path) => path.includes("soloring")) ? (nextTools(paths, []) ?? []) : [], rings: files.length ? rings().filter((ring) => fits(paths, ring)).map((ring) => ring.id) : [] };
   },
   // The two windows are two pages of the same browser.
   async openMain(handoff) {
@@ -186,6 +209,12 @@ export const mock: Backend = {
       const options = tools.find((item) => item.id === one.tool)!.options;
       if (Object.keys(one.options).some((id) => !options.some((option) => option.id === id))) return fail("invalid_option");
       if (options.some((option) => option.kind === "password" && option.required && !one.options[option.id])) return fail("invalid_option");
+    }
+    // The worker opens each file, so it also sees the restrictions of a locked file.
+    let states = job.inputs.map((path) => info(path, true));
+    for (const one of steps) {
+      if (states.some((file) => file.restricted) && NEW_ENCRYPTION.includes(one.tool)) return fail("restricted");
+      states = after(states, one.tool);
     }
     const last = steps.at(-1)!.tool;
     if (job.inputs[0]!.includes("lectura") && !job.outputDir) return fail("cannot_write");

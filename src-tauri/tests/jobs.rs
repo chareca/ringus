@@ -1091,6 +1091,73 @@ fn restrictions_without_a_password_to_open_stay() {
     }
 }
 
+/// unlock removes the password and the restrictions, also with the open password. inspect reports the
+/// files that do not permit copies (pdf_to_image ignores this restriction), and the command line gives a note.
+#[test]
+fn unlock_frees_the_file_and_no_copy_gets_a_note() {
+    use mupdf::pdf::{Encryption, PdfWriteOptions, Permission};
+    let dir = folder("no copy");
+    let plain = pdf(&dir, "plain.pdf", &["uno"]);
+    let protected = |name: &str, password: &str| {
+        let path = dir.join(name).to_str().unwrap().to_owned();
+        let mut options = PdfWriteOptions::default();
+        options
+            .set_encryption(Encryption::Aes256)
+            .set_owner_password("owner")
+            .set_user_password(password)
+            .set_permissions(Permission::PRINT);
+        PdfDocument::open(&plain)
+            .unwrap()
+            .save_with_options(&path, options)
+            .unwrap();
+        path
+    };
+    let restricted = protected("restricted.pdf", "");
+    let locked = protected("locked.pdf", "1");
+
+    let found = jobs(&dir)
+        .inspect(vec![restricted.clone(), plain.clone(), locked.clone()])
+        .unwrap();
+    let no_copy: Vec<_> = found.files.iter().map(|file| file.no_copy).collect();
+    assert_eq!(no_copy, [true, false, false]);
+    assert_eq!(
+        serde_json::to_value(&found.files[0]).unwrap()["noCopy"],
+        true
+    );
+
+    // The open password of a locked file with restrictions: no encryption and all the permissions.
+    let job = Job {
+        password: Some("1".into()),
+        ..job("unlock", &[&locked], &[])
+    };
+    let file = jobs(&dir).run(job, |_| {}).unwrap().remove(0);
+    let pdf = PdfDocument::open(file.to_str().unwrap()).unwrap();
+    assert!(!pdf.needs_password().unwrap() && pdf.permissions().is_all());
+    assert!(
+        pdf.trailer()
+            .unwrap()
+            .get_dict("Encrypt")
+            .unwrap()
+            .is_none()
+    );
+
+    let ringus = |file: &str| {
+        let output = app(&dir)
+            .args(["pdf_to_image", file])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let note = "note: restricted.pdf does not allow copying; Ringus converts it anyway.\n";
+    assert_eq!(ringus("restricted.pdf"), (0, note.to_owned()));
+    assert_eq!(ringus("plain.pdf"), (0, String::new()));
+}
+
 #[test]
 fn a_link_that_changes_a_layer_stays() {
     let dir = folder("layer links");
@@ -1225,8 +1292,10 @@ fn a_long_file_is_protected_quickly() {
     );
 }
 
+/// merge, protect and restrict write a new encryption: an input with restrictions must be unlocked first.
+/// A chain that starts with unlock works.
 #[test]
-fn merge_and_protect_keep_the_restrictions() {
+fn merge_and_protect_refuse_restrictions() {
     use mupdf::pdf::{Encryption, PdfWriteOptions, Permission};
     let dir = folder("merge restrictions");
     let plain = pdf(&dir, "plain.pdf", &["uno"]);
@@ -1251,22 +1320,55 @@ fn merge_and_protect_keep_the_restrictions() {
             password: Some("1".into()),
             ..job("merge", inputs, &[])
         };
-        let file = jobs(&dir).run(job, |_| {}).unwrap().remove(0);
+        let file = jobs(&dir).run(job, |_| {})?.remove(0);
         let mut pdf = PdfDocument::open(file.to_str().unwrap()).unwrap();
         let locked = pdf.needs_password().unwrap();
         assert!(!locked || pdf.authenticate("1").unwrap());
-        (locked, pdf.permissions().bits())
+        Ok((locked, pdf.permissions().bits()))
     };
-    let (print, all) = (Permission::PRINT.bits(), Permission::all().bits());
-    assert_eq!(merge(&[&plain, &copy, &edit]), (false, print));
-    assert_eq!(merge(&[&locked, &edit, &plain]), (true, print));
-    assert_eq!(merge(&[&open, &plain]), (true, all));
-    assert_eq!(merge(&[&plain, &plain]), (false, all));
+    let all = Permission::all().bits();
+    let refused = Err(ErrorCode::Restricted);
+    assert_eq!(merge(&[&plain, &copy, &edit]), refused);
+    assert_eq!(merge(&[&locked, &edit, &plain]), refused);
+    // A locked file with restrictions: inspect cannot see them, the worker refuses it.
+    assert_eq!(merge(&[&locked, &plain]), refused);
+    assert_eq!(merge(&[&open, &plain]), Ok((true, all)));
+    assert_eq!(merge(&[&plain, &plain]), Ok((false, all)));
+    for (tool, options) in [
+        ("protect", [("new_password", "2")]),
+        ("restrict", [("owner_password", "2")]),
+    ] {
+        let result = run(&dir, tool, &[&copy], &options);
+        assert_eq!(result, Err(ErrorCode::Restricted), "{tool}");
+    }
+    // The planning of a chain does not offer these tools for a file with restrictions.
+    let found = jobs(&dir)
+        .inspect(vec![copy.clone(), edit.clone()])
+        .unwrap();
+    assert!(found.files.iter().all(|file| file.restricted));
+    assert!(found.tools.contains(&"unlock") && !found.tools.contains(&"merge"));
+    let one = jobs(&dir).inspect(vec![copy.clone()]).unwrap().tools;
+    assert!(!one.contains(&"protect") && !one.contains(&"restrict") && one.contains(&"compress"));
 
-    let file = run(&dir, "protect", &[&copy], &[("new_password", "2")]).unwrap();
-    let mut pdf = PdfDocument::open(&file[0]).unwrap();
-    assert!(pdf.needs_password().unwrap() && pdf.authenticate("2").unwrap());
+    // unlock (with the owner password), then merge, then restrict.
+    let job = Job {
+        password: Some("owner".into()),
+        ..chain(
+            "unlock",
+            &[&copy, &edit],
+            &[
+                ("merge", &[]),
+                ("restrict", &[("owner_password", "new"), ("print", "yes")]),
+            ],
+        )
+    };
+    let file = jobs(&dir).run(job, |_| {}).unwrap().remove(0);
+    let mut pdf = PdfDocument::open(file.to_str().unwrap()).unwrap();
+    assert!(!pdf.needs_password().unwrap());
+    assert_eq!(pdf.page_count().unwrap(), 2);
+    assert!(pdf.permissions().contains(Permission::PRINT));
     assert!(!pdf.permissions().contains(Permission::MODIFY));
+    assert!(pdf.authenticate("new").unwrap() && pdf.permissions().is_all());
 }
 
 #[cfg(unix)]
@@ -2552,6 +2654,267 @@ fn clean_keeps_the_streams_of_data() {
     assert_eq!(picture(&file, 0), picture(&input, 0));
 }
 
+/// Two pages whose resources give the name /Im0 to different images (red and blue). `extra` adds the
+/// objects that the two pages share, and `keys` adds keys to the two pages.
+fn two_contexts(folder: &Path, name: &str, keys: [&str; 2], extra: &[(i32, Vec<u8>)]) -> String {
+    let image = |rgb: &[u8]| {
+        data_stream(
+            "/Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceRGB/BitsPerComponent 8",
+            rgb,
+        )
+    };
+    let mut objects: Vec<(i32, Vec<u8>)> = vec![
+        (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+        (2, b"<</Type/Pages/Kids[3 0 R 10 0 R]/Count 2/MediaBox[0 0 200 200]>>".to_vec()),
+        (
+            3,
+            format!("<</Type/Page/Parent 2 0 R/Contents 4 0 R{}/Resources<</XObject<</Fm 5 0 R/Im0 6 0 R>>>>>>", keys[0]).into_bytes(),
+        ),
+        (
+            10,
+            format!("<</Type/Page/Parent 2 0 R/Contents 4 0 R{}/Resources<</XObject<</Fm 5 0 R/Im0 11 0 R>>>>>>", keys[1]).into_bytes(),
+        ),
+        (4, data_stream("", b"q 2 0 0 2 10 10 cm /Fm Do Q")),
+        (6, image(b"\xFF\0\0")),
+        (11, image(b"\0\0\xFF")),
+    ];
+    objects.extend(extra.iter().cloned());
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (number, object) in &objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    write(folder, name, pdf)
+}
+
+/// A form or an appearance without /Resources uses the resources of the place that draws it. When two
+/// places with different resources share it, each place keeps its own image.
+#[test]
+fn a_shared_stream_without_resources_keeps_each_image() {
+    let dir = folder("clean shared");
+    let draw = b"q 40 0 0 40 0 0 cm /Im0 Do Q";
+    let form = two_contexts(&dir, "form.pdf", ["", ""], &[(5, form_stream(draw))]);
+    // The expected look: each page has its own form, with its resources.
+    let file = run(&dir, "clean", &[&form], &[]).unwrap().remove(0);
+    for page in 0..2 {
+        assert!(
+            picture(&file, page) == picture(&form, page),
+            "form, page {page}"
+        );
+    }
+    assert!(picture(&file, 0) != picture(&file, 1));
+    // Two annotations on two pages share one appearance without /Resources. The page draws a form with
+    // its own /Resources (a second form for the expected look).
+    let annot = |number: i32| format!("/Annots[{number} 0 R]");
+    let square = |ap: i32| {
+        format!("<</Type/Annot/Subtype/Square/Rect[100 100 140 140]/AP<</N {ap} 0 R>>>>")
+            .into_bytes()
+    };
+    let blank = data_stream(
+        "/Type/XObject/Subtype/Form/BBox[0 0 40 40]/Resources<<>>",
+        b"",
+    );
+    let look = data_stream("/BBox[0 0 40 40]", draw);
+    let shared = two_contexts(
+        &dir,
+        "shared.pdf",
+        [&annot(7), &annot(8)],
+        &[
+            (5, blank.clone()),
+            (7, square(9)),
+            (8, square(9)),
+            (9, look.clone()),
+        ],
+    );
+    let red = data_stream("/BBox[0 0 40 40]/Resources<</XObject<</Im0 6 0 R>>>>", draw);
+    let blue = data_stream(
+        "/BBox[0 0 40 40]/Resources<</XObject<</Im0 11 0 R>>>>",
+        draw,
+    );
+    let expected = two_contexts(
+        &dir,
+        "expected.pdf",
+        [&annot(7), &annot(8)],
+        &[
+            (5, blank),
+            (7, square(9)),
+            (8, square(12)),
+            (9, red),
+            (12, blue),
+        ],
+    );
+    let file = run(&dir, "clean", &[&shared], &[]).unwrap().remove(0);
+    for page in 0..2 {
+        assert!(
+            picture(&file, page) == picture(&expected, page),
+            "appearance, page {page}"
+        );
+    }
+    assert!(picture(&file, 0) != picture(&file, 1));
+    assert!(is_clean(&dir));
+}
+
+/// MuPDF does not decrypt a stream with the Identity crypt filter, and encrypts it again at each save. clean
+/// refuses an encrypted file with such a stream, except XMP, which clean deletes.
+#[test]
+fn clean_refuses_streams_with_a_crypt_filter() {
+    use mupdf::pdf::{Encryption, PdfWriteOptions};
+    let dir = folder("clean crypt");
+    let crypt = "/Filter[/Crypt]/DecodeParms[<</Name/Identity>>]";
+    let encrypted = |name: &str, font: &str, xmp: &str, catalog: &str| {
+        let objects: Vec<(i32, Vec<u8>)> = vec![
+            (1, format!("<</Type/Catalog/Pages 2 0 R/Metadata 7 0 R{catalog}>>").into_bytes()),
+            (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
+            (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>".to_vec()),
+            (4, data_stream("", b"BT /F 12 Tf 10 100 Td (text) Tj ET")),
+            (5, b"<</Type/Font/Subtype/TrueType/BaseFont/X/FirstChar 32/LastChar 126/Widths[]/FontDescriptor<</Type/FontDescriptor/FontName/X/Flags 32/FontBBox[0 0 1000 1000]/ItalicAngle 0/Ascent 800/Descent -200/CapHeight 700/StemV 80/FontFile2 6 0 R>>>>".to_vec()),
+            (6, data_stream(&format!("/Length1 9{font}"), b"FONT DATA")),
+            (7, data_stream(&format!("/Type/Metadata/Subtype/XML{xmp}"), b"<x:xmpmeta>Secret</x:xmpmeta>")),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for (number, object) in &objects {
+            pdf.extend(format!("{number} 0 obj ").bytes());
+            pdf.extend(object);
+            pdf.extend(b" endobj\n");
+        }
+        pdf.extend(b"trailer <</Root 1 0 R>>\n");
+        let plain = write(&dir, &format!("plain-{name}"), pdf);
+        let path = dir.join(name).to_str().unwrap().to_owned();
+        let mut options = PdfWriteOptions::default();
+        options
+            .set_encryption(Encryption::Aes256)
+            .set_owner_password("o");
+        PdfDocument::open(&plain)
+            .unwrap()
+            .save_with_options(&path, options)
+            .unwrap();
+        fs::remove_file(plain).unwrap();
+        path
+    };
+    let font = encrypted("font.pdf", crypt, "", "");
+    assert_eq!(
+        run(&dir, "clean", &[&font], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines()
+            .last()
+            .unwrap()
+            .contains("content (crypt filter)"),
+        "{log}"
+    );
+    // Only the XMP stream has the filter: clean deletes it.
+    let xmp = encrypted("xmp.pdf", "", crypt, "");
+    let file = run(&dir, "clean", &[&xmp], &[]).unwrap().remove(0);
+    let found = content(&file);
+    assert!(
+        !found.contains("xmpmeta") && !found.contains("/Metadata"),
+        "{found}"
+    );
+    // The result keeps the encryption.
+    assert!(found.contains("/Encrypt"));
+    assert_eq!(texts(&file), ["text"]);
+    // The XMP stream with the filter is also under another key: it stays, and the last check refuses it.
+    let data = encrypted("data.pdf", "", crypt, "/Data 7 0 R");
+    assert_eq!(
+        run(&dir, "clean", &[&data], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines()
+            .last()
+            .unwrap()
+            .contains("metadata check (crypt filter)"),
+        "{log}"
+    );
+    assert!(!dir.join("data-cleaned.pdf").exists());
+    assert!(is_clean(&dir));
+}
+
+/// The copies of shared forms have a limit of number and of bytes. The test makes the limits small:
+/// 10 copies and 1000 bytes.
+#[cfg(unix)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no RINGUS_COPY_COUNT"
+)]
+#[test]
+fn the_copies_of_shared_forms_have_a_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("copy limits");
+    let worker = write(
+        &dir,
+        "worker",
+        format!("#!/bin/sh\nRINGUS_COPY_COUNT=10 RINGUS_COPY_BYTES=1000 exec '{APP}' \"$@\"\n"),
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut jobs = Jobs::new(worker.into());
+    jobs.log_dir = dir.join("logs");
+    jobs.config_dir = dir.join("config");
+    // Two pages with different resources share `forms` forms without /Resources.
+    // `alpha`: the second page has this value in its resources (1: the same resources as the first page).
+    let shared = |name: &str, forms: i32, content: &[u8], alpha: &str| {
+        let map: String = (0..forms)
+            .map(|n| format!("/F{n} {} 0 R", 20 + n))
+            .collect();
+        let draw: String = (0..forms).map(|n| format!("/F{n} Do ")).collect();
+        let mut objects: Vec<(i32, Vec<u8>)> = vec![
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, b"<</Type/Pages/Kids[3 0 R 5 0 R]/Count 2/MediaBox[0 0 100 100]>>".to_vec()),
+            (3, format!("<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</XObject<<{map}>>/ExtGState<</A<</CA 1>>>>>>>>").into_bytes()),
+            (5, format!("<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</XObject<<{map}>>/ExtGState<</A<</CA {alpha}>>>>>>>>").into_bytes()),
+            (4, data_stream("", draw.as_bytes())),
+        ];
+        for n in 0..forms {
+            objects.push((20 + n, form_stream(content)));
+        }
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for (number, object) in &objects {
+            pdf.extend(format!("{number} 0 obj ").bytes());
+            pdf.extend(object);
+            pdf.extend(b" endobj\n");
+        }
+        pdf.extend(b"trailer <</Root 1 0 R>>\n");
+        write(&dir, name, pdf)
+    };
+    let clean = |input: &String| jobs.run(job("clean", &[input], &[]), |_| {});
+    let last_log = || {
+        let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+        log.lines().last().unwrap().to_owned()
+    };
+    // Two pages with the same resources share a form: no copy, also with a limit of 0 copies.
+    let worker = write(
+        &dir,
+        "worker0",
+        format!("#!/bin/sh\nRINGUS_COPY_COUNT=0 exec '{APP}' \"$@\"\n"),
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut none = Jobs::new(worker.into());
+    none.log_dir = dir.join("logs");
+    none.config_dir = dir.join("config");
+    let same = shared("same.pdf", 1, b"0 0 9 9 re f", "1");
+    assert!(none.run(job("clean", &[&same], &[]), |_| {}).is_ok());
+    // With different resources, the same file needs one copy.
+    let other = shared("other.pdf", 1, b"0 0 9 9 re f", "0.5");
+    let result = none.run(job("clean", &[&other], &[]), |_| {});
+    assert_eq!(result, Err(ErrorCode::FileTooLarge));
+    // Below the limits: 3 empty forms give 3 copies.
+    assert!(clean(&shared("few.pdf", 3, b"", "0.5")).is_ok());
+    // 20 empty forms: 20 copies of 0 bytes of data.
+    let many = clean(&shared("many.pdf", 20, b"", "0.5"));
+    assert_eq!(many, Err(ErrorCode::FileTooLarge));
+    assert!(last_log().contains("content (copies)"));
+    // One form of 2000 bytes: one copy.
+    let large = clean(&shared("large.pdf", 1, &[b' '; 2000], "0.5"));
+    assert_eq!(large, Err(ErrorCode::FileTooLarge));
+    assert!(last_log().contains("content (copies)"));
+    assert!(is_clean(&dir));
+}
+
 /// The letters of a Type 3 font use the resources of the font. A letter that draws an image keeps it,
 /// also in a font that no page uses (here in the resources of the form fields).
 #[test]
@@ -2765,7 +3128,7 @@ fn restrict_needs_the_owner_password() {
     // The restrictions of another person stay.
     assert_eq!(
         run(&dir, "restrict", &[&file], &[("owner_password", "3")]),
-        Err(ErrorCode::UnsupportedFile)
+        Err(ErrorCode::Restricted)
     );
 
     // unlock with the owner password removes the restrictions. inspect offers it, but not as the first tool.
@@ -2773,7 +3136,7 @@ fn restrict_needs_the_owner_password() {
     let found = jobs.inspect(vec![file.clone()]).unwrap();
     assert!(!found.files[0].locked);
     assert!(found.tools.contains(&"unlock") && found.tools[0] != "unlock");
-    assert!(!found.tools.contains(&"restrict") && found.tools.contains(&"protect"));
+    assert!(!found.tools.contains(&"restrict") && !found.tools.contains(&"protect"));
     let plain = jobs.inspect(vec![input.clone()]).unwrap().tools;
     assert!(!plain.contains(&"unlock") && plain.contains(&"restrict"));
     let unlock = |password: Option<&str>| {
@@ -3240,6 +3603,10 @@ fn a_page_without_type_keeps_its_look() {
 /// The last check decodes a valid large stream, and stops one over the limit. The test makes the limits
 /// small: 8 MB for each stream, and 1 MB in place of the 100 MB of a compression bomb.
 #[cfg(unix)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no RINGUS_DECODED_LIMIT"
+)]
 #[test]
 fn the_last_check_has_a_size_limit() {
     use std::os::unix::fs::PermissionsExt;
@@ -3350,10 +3717,8 @@ fn short_filter_names_and_tags() {
 }
 
 /// Checks of the last step of clean, and of the resources of appearances.
-#[cfg(unix)]
 #[test]
 fn clean_checks_its_result() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = folder("clean checks");
     let save = |name: &str, objects: &[(i32, Vec<u8>)]| {
         let mut pdf = b"%PDF-1.7\n".to_vec();
@@ -3491,7 +3856,19 @@ fn clean_checks_its_result() {
         run(&dir, "clean", &[&parts], &[]),
         Err(ErrorCode::UnsupportedFile)
     );
-    // A very large inline image needs more memory than the limit (small here): the job stops quickly.
+    assert!(is_clean(&dir));
+}
+
+/// A very large inline image needs more memory than the limit (small here): the job stops quickly.
+#[cfg(unix)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no RINGUS_CONTENT_MEMORY"
+)]
+#[test]
+fn the_content_has_a_memory_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("content memory");
     let worker = write(
         &dir,
         "worker",
@@ -3501,18 +3878,13 @@ fn clean_checks_its_result() {
     let mut jobs = Jobs::new(worker.into());
     jobs.log_dir = dir.join("logs");
     jobs.config_dir = dir.join("config");
-    let huge = save(
-        "huge.pdf",
-        &[
-            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
-            (2, pages.clone()),
-            (3, page.clone()),
-            (
-                4,
-                data_stream("", b"BI /W 10000 /H 10000 /CS /RGB /BPC 8 ID x EI"),
-            ),
-        ],
-    );
+    let mut huge = b"%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R>> endobj\n4 0 obj ".to_vec();
+    huge.extend(data_stream(
+        "",
+        b"BI /W 10000 /H 10000 /CS /RGB /BPC 8 ID x EI",
+    ));
+    huge.extend(b" endobj\ntrailer <</Root 1 0 R>>\n");
+    let huge = write(&dir, "huge.pdf", huge);
     assert_eq!(
         jobs.run(job("clean", &[&huge], &[]), |_| {}),
         Err(ErrorCode::FileTooLarge)
@@ -3527,6 +3899,10 @@ fn clean_checks_its_result() {
 
 /// The decoded data of all the inline images of a job has a limit. The test makes the limit small.
 #[cfg(unix)]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "a release build has no RINGUS_INLINE_BUDGET"
+)]
 #[test]
 fn inline_images_have_a_total_limit() {
     use std::os::unix::fs::PermissionsExt;
@@ -3609,7 +3985,8 @@ fn a_queued_cancel_starts_no_worker() {
         jobs.log_dir = dir.join("logs");
         jobs.config_dir = dir.join("config");
         let job = chain("repair", &[&input], &[("compress", &[]), ("clean", &[])]);
-        // The cancel comes when the worker of the first step has ended, so after its result.
+        // The cancel comes when the worker of the first step has ended. The app can read the cancel before
+        // or after the result of that step: in the two cases, no second worker starts.
         let first = Cell::new(true);
         let result = jobs.run(job, |_| {
             if first.replace(false) {

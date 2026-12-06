@@ -8,7 +8,7 @@ import { pageGrid } from "./grid";
 import { t } from "./i18n";
 import { parsePages } from "./pages";
 import { ring } from "./ring";
-import { badStep, chain, following, move, normal, secrets, shown } from "./rings";
+import { badStep, chain, copyNotice, following, move, normal, secrets, shown } from "./rings";
 import { start, toCode, type Failure } from "./run";
 import { openSettings } from "./settings";
 import { describe, filesLabel, name, whyNot } from "./tools";
@@ -340,8 +340,10 @@ function toolScreen(current: Open) {
 
   if (files.length) problem.textContent = blocked();
   const about = saved ? saved.steps.map((step) => t(`tool.${step.tool}`)).join(" → ") : t(`tool.${current.id}.about`);
+  const steps = saved ? saved.steps.map((step) => step.tool) : [current.id];
+  const notes = [steps[0] === "unlock" && "notice.unlock", copyNotice(found.files, steps) && "notice.no_copy"].flatMap((key) => (key ? [h("p", { className: "hint" }, t(key))] : []));
   show("tool", label,
-    h("header", {}, back(() => showTool(undefined)), heading(label), h("p", {}, about),
+    h("header", {}, back(() => showTool(undefined)), heading(label), h("p", {}, about), ...notes,
       saved && h("button", { type: "button", className: "link", onclick: () => editorScreen(saved) }, t("ring.edit"))),
     work,
     form);
@@ -355,7 +357,7 @@ function fileList(current: Open) {
     ? h("p", {}, t("files.empty"))
     : joins
       ? fileGrid({
-          files: files.map((path) => found.files.find((file) => file.path === path) ?? { path, kind: "pdf", locked: false }),
+          files: files.map((path) => found.files.find((file) => file.path === path) ?? { path, kind: "pdf", locked: false, noCopy: false }),
           password: (path) => passwords.get(path),
           preview: (path, password) => backend.preview(path, 1, password),
           change: (order) => (files = order),
@@ -723,6 +725,11 @@ function resultScreen(current: Open, outputs: string[], failures: Failure[], ope
       const folder = await backend.pickFolder();
       if (folder) void run(current, failed, folder);
     } else if (code === "missing_program") await setFiles(failed, undefined);
+    // Unlock removes the restrictions. Only a locked file can have restrictions here: inspect sees them in the other files.
+    else if (code === "restricted") {
+      const locked = failed.filter((path) => found.files.some((file) => file.path === path && file.locked));
+      await setFiles(locked.length ? locked : failed, toolOf("unlock"));
+    }
     else if (code === "damaged_file" && repair && repair !== current) await setFiles(failed, repair);
     else if (["damaged_file", "unsupported_file", "file_too_large"].includes(code)) await setFiles([], current);
     else if (opening || code === "invalid_option" || code === "cancelled") await setFiles(failed, current);

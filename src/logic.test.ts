@@ -1,13 +1,13 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import cargo from "../src-tauri/Cargo.toml?raw";
 import { version } from "../package.json";
 import en from "./en.json";
 import es from "./es.json";
 import cases from "./command-cases.json";
 import { commandOf, freeCommand, validCommand } from "./commands";
-import type { Ring } from "./contract";
-import { nextTools, tools } from "./mock";
-import { badStep, chain, move, secrets, shown } from "./rings";
+import type { FileInfo, Ring } from "./contract";
+import { mock, nextTools, tools } from "./mock";
+import { badStep, chain, copyNotice, move, secrets, shown } from "./rings";
 import { arrangement, formatPages, parsePages, togglePage } from "./pages";
 import { createFire } from "./fire";
 import { shorten } from "./dom";
@@ -95,6 +95,50 @@ test("the mock: next_tools follows the files of each step", () => {
   // Clean keeps the kind: a photo stays a photo, so compress cannot follow.
   expect(nextTools(["/a.jpg"], ["clean"])).not.toContain("compress");
   expect(nextTools(["/a.pdf"], ["clean"])).toContain("compress");
+});
+
+test("the mock: a file with restrictions, as in tools.rs (NEW_ENCRYPTION)", async () => {
+  // merge, protect and restrict refuse it. unlock fits it, but it is not the first tool.
+  const one = nextTools(["/restringido.pdf"], [])!;
+  expect(one).not.toContain("protect");
+  expect(one).not.toContain("restrict");
+  expect(one).toContain("unlock");
+  expect(one[0]).not.toBe("unlock");
+  expect(nextTools(["/restringido.pdf", "/b.pdf"], [])).not.toContain("merge");
+  expect(nextTools(["/restringido.pdf", "/b.pdf"], ["merge"])).toBeNull();
+  // unlock removes the restrictions. A joined file has none.
+  expect(nextTools(["/restringido.pdf"], ["unlock"])).toContain("protect");
+  // inspect cannot see the restrictions of a locked file: merge stays, and run rejects it.
+  expect(nextTools(["/protegido-restringido.pdf", "/b.pdf"], [])).toContain("merge");
+  const job = (tool: string, then: string[] = []) => ({
+    id: "r", tool, inputs: ["/protegido-restringido.pdf", "/b.pdf"], options: {}, password: "1234",
+    // oxlint-disable-next-line unicorn/no-thenable -- The contract names the field "then". It is a list, not a function.
+    then: then.map((one) => ({ tool: one, options: {} })),
+  });
+  await expect(mock.run(job("merge"), () => {})).rejects.toBe("restricted");
+  await expect(mock.run(job("compress", ["merge"]), () => {})).rejects.toBe("restricted");
+  // The password comes first, as in the worker.
+  await expect(mock.run({ ...job("merge"), password: undefined }, () => {})).rejects.toBe("password_required");
+  await expect(mock.run({ ...job("unlock", ["merge"]), inputs: ["/protegido-restringido.pdf", "/protegido.pdf"] }, () => {})).resolves.toHaveLength(1);
+});
+
+test("the mock: noCopy only for a PDF without a password that does not permit copies, as in Rust", async () => {
+  vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {} }); // The rings of inspect.
+  const { files } = await mock.inspect(["/nocopia.pdf", "/protegido-nocopia.pdf", "/b.pdf", "/nocopia.jpg"]);
+  expect(files.map((file) => file.noCopy)).toEqual([true, false, false, false]);
+  // A file without copies has restrictions.
+  expect(nextTools(["/nocopia.pdf"], [])).not.toContain("protect");
+  vi.unstubAllGlobals();
+});
+
+test("the notice of PDF to image: a file without copies, and pdf_to_image after a step that is not unlock", () => {
+  const file = (noCopy: boolean): FileInfo => ({ path: "/a.pdf", kind: "pdf", locked: false, noCopy });
+  expect(copyNotice([file(false), file(true)], ["pdf_to_image"])).toBe(true);
+  expect(copyNotice([file(true)], ["compress", "pdf_to_image"])).toBe(true);
+  expect(copyNotice([file(false)], ["pdf_to_image"])).toBe(false);
+  expect(copyNotice([file(true)], ["compress"])).toBe(false);
+  // unlock removes the restrictions.
+  expect(copyNotice([file(true)], ["unlock", "pdf_to_image"])).toBe(false);
 });
 
 test("the mock: the order rules of Rust", () => {

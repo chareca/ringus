@@ -138,6 +138,7 @@ impl Jobs {
                     path,
                     locked: false,
                     restricted: false,
+                    no_copy: false,
                 }
             })
             .collect();
@@ -148,11 +149,11 @@ impl Jobs {
         if !pdfs.is_empty() {
             let paths = pdfs.iter().map(|file| file.path.clone()).collect();
             // After an error the files are not "locked". run() then gives the exact error.
-            let states: Vec<(bool, bool)> = self
+            let states: Vec<(bool, bool, bool)> = self
                 .ask("inspect", Request::Locked { paths })
                 .unwrap_or_default();
-            for (file, (locked, restricted)) in pdfs.iter_mut().zip(states) {
-                (file.locked, file.restricted) = (locked, restricted);
+            for (file, (locked, restricted, no_copy)) in pdfs.iter_mut().zip(states) {
+                (file.locked, file.restricted, file.no_copy) = (locked, restricted, no_copy);
             }
         }
         Ok(files)

@@ -1,5 +1,9 @@
 // My Rings: saved chains of tools. Rust decides which steps can follow: this file has no rules of its own.
-import type { Option, Ring, Step, Tool } from "./contract";
+import type { FileInfo, Option, Ring, Step, Tool } from "./contract";
+
+/** pdf_to_image ignores "no copy" (FileInfo.noCopy): the user gets a notice. unlock removes the restrictions, and it is only the first step. */
+export const copyNotice = (files: FileInfo[], steps: string[]) =>
+  steps[0] !== "unlock" && steps.includes("pdf_to_image") && files.some((file) => file.noCopy);
 
 /** The password options of the steps. The app asks for them when the ring runs, because a ring never keeps a password. */
 export const secrets = (ring: Ring, tools: Tool[]): Option[] =>

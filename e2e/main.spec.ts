@@ -368,6 +368,49 @@ test("markitdown is not included: the files stay for another tool", async ({ pag
   await axe();
 });
 
+test("a locked file with restrictions: merge fails, the files stay, and the next step opens unlock with the locked file", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "protegido-restringido.pdf", "b.pdf");
+  await page.getByRole("button", { name: "Unir PDF", exact: true }).click();
+  await page.locator("form .cta").click();
+  await page.getByLabel(/^Contraseña de/).fill("1234");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Un archivo tiene restricciones. Desbloquealo primero." })).toBeVisible();
+  await expect(page.locator(".outcome li")).toHaveText(["protegido-restringido.pdf", "b.pdf"]);
+  await axe();
+  await page.getByRole("button", { name: "Desbloquearlo" }).click();
+  await expect(page.getByRole("heading", { name: "Desbloquear PDF" })).toBeVisible();
+  await expect(page.locator(".files .name")).toHaveText(["protegido-restringido.pdf"]);
+  await expect(page.getByText("Desbloquear también saca las restricciones (imprimir, copiar, editar).")).toBeVisible();
+  await axe();
+});
+
+test("a file without copies: PDF to image says that it converts it anyway, also in a ring and in the mini window", async ({ page, axe }) => {
+  const notice = page.getByText("Un archivo no permite copiar. Ringus lo convierte igual.");
+  await page.goto("/");
+  await choose(page, "nocopia.pdf");
+  await page.getByRole("button", { name: "PDF a imagen" }).click();
+  await expect(notice).toBeVisible();
+  await axe();
+  // A file that permits copies: no notice.
+  await page.goto("/");
+  await choose(page, "b.pdf");
+  await page.getByRole("button", { name: "PDF a imagen" }).click();
+  await expect(page.getByRole("heading", { name: "PDF a imagen" })).toBeVisible();
+  await expect(notice).toBeHidden();
+  await page.evaluate(() => localStorage.setItem("rings", JSON.stringify([{ id: "r1", name: "Fotos", command: "fotos", steps: [{ tool: "compress", options: {} }, { tool: "pdf_to_image", options: {} }] }])));
+  await page.goto("/");
+  await choose(page, "nocopia.pdf");
+  await page.getByRole("button", { name: "Fotos" }).click();
+  await expect(notice).toBeVisible();
+  await page.goto("/mini.html");
+  await choose(page, "nocopia.pdf");
+  await page.getByRole("button", { name: "PDF a imagen" }).click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await expect(notice).toBeVisible();
+  await axe();
+});
+
 test("a new order of the files stays when a late inspection ends", async ({ page }) => {
   await page.goto("/");
   await choose(page, "a.pdf", "b.pdf");

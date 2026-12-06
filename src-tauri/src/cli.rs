@@ -277,6 +277,21 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
     if args.password_stdin && !asked && job.then.is_none() && args.command != "ring" {
         job.password = Some(password(args, "")?);
     }
+    // pdf_to_image ignores the restriction "no copy". The user gets a note (not in JSON: stderr has the error).
+    if job.tools().contains(&"pdf_to_image") && job.tool != "unlock" && !args.json {
+        let files = jobs.inspect(args.files.clone()).map(|found| found.files);
+        for file in files.unwrap_or_default() {
+            if file.no_copy {
+                let name = std::path::Path::new(&file.path)
+                    .file_name()
+                    .unwrap_or_default();
+                eprintln!(
+                    "note: {} does not allow copying; Ringus converts it anyway.",
+                    name.to_string_lossy()
+                );
+            }
+        }
+    }
     let start = |job: Job| {
         let visible = io::stderr().is_terminal() && !args.json;
         let result = jobs.run(job, |step| {
@@ -478,6 +493,7 @@ fn message(code: ErrorCode) -> &'static str {
         ErrorCode::InvalidOption => "an option is not correct for this file.",
         ErrorCode::CannotWrite => "the app cannot write into the folder.",
         ErrorCode::MissingProgram => "this installation does not include markitdown.",
+        ErrorCode::Restricted => "a file has restrictions. Unlock it first.",
         ErrorCode::Cancelled => "the job was cancelled.",
         ErrorCode::Internal => "the app failed.",
     }

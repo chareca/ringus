@@ -5,7 +5,7 @@ import type { Inspection, Ring, Tool } from "./contract";
 import { h } from "./dom";
 import { setLang, t } from "./i18n";
 import { ring } from "./ring";
-import { chain, secrets } from "./rings";
+import { chain, copyNotice, secrets } from "./rings";
 import { start, toCode } from "./run";
 import { defaults, describe, filesLabel, name, whyNot } from "./tools";
 
@@ -145,10 +145,13 @@ async function use(tool: Tool, saved?: Ring) {
   asked = undefined; // A late inspection does not replace a result.
 
   const [failure] = failures;
+  // This window runs a quick tool without a screen, so the notice of "no copy" comes with the result.
+  const copied = outputs.length > 0 && copyNotice(found.files, saved ? saved.steps.map((step) => step.tool) : [tool.id]);
   const title = !failure ? "title" : outputs.length ? "partial" : failure.code === "cancelled" ? "cancelled" : "failed";
   state(() => {
-    const result = outputs.length === 1 ? filesLabel([{ path: outputs[0]!, kind: "pdf", locked: false }]) : h("p", {}, t("mini.new_files", { count: outputs.length }));
+    const result = outputs.length === 1 ? filesLabel([{ path: outputs[0]!, kind: "pdf", locked: false, noCopy: false }]) : h("p", {}, t("mini.new_files", { count: outputs.length }));
     show(false, [h("h1", { className: "big" }, t(`done.${title}`)), ...(outputs.length ? [result] : [])],
+      ...(copied ? [h("p", { className: "hint" }, t("notice.no_copy"))] : []),
       ...(outputs.length ? [button(t("done.reveal"), () => void backend.reveal(outputs), "cta")] : []),
       ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), button(t("mini.main"), () => void handoff(target, failures.flatMap((f) => f.files)), "secondary")] : []),
       button(t(waiting.size ? "handoff.open" : "mini.new"), empty, outputs.length || failure ? "link" : "cta"));
