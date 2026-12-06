@@ -385,6 +385,29 @@ test("a locked file with restrictions: merge fails, the files stay, and the next
   await axe();
 });
 
+test("a locked file without copies: the result says that PDF to image converted it anyway; a file without a lock gets the notice only before", async ({ page, axe }) => {
+  const notice = page.getByText("Un archivo no permite copiar. Ringus lo convierte igual.");
+  await page.goto("/");
+  await choose(page, "protegido-nocopia.pdf");
+  await page.getByRole("button", { name: "PDF a imagen" }).click();
+  await expect(page.getByRole("heading", { name: "PDF a imagen" })).toBeVisible();
+  await expect(notice).toBeHidden(); // inspect cannot see it.
+  await page.locator("form .cta").click();
+  await page.getByLabel(/^Contraseña de/).fill("1234");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await expect(notice).toBeVisible();
+  await axe();
+  await page.goto("/");
+  await choose(page, "nocopia.pdf");
+  await page.getByRole("button", { name: "PDF a imagen" }).click();
+  await expect(notice).toBeVisible();
+  await page.locator("form .cta").click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await expect(notice).toBeHidden();
+  await axe();
+});
+
 test("unlock of a file with restrictions that opens without a password asks for no password; a locked file still does", async ({ page, axe }) => {
   await page.goto("/");
   await choose(page, "restringido.pdf");
@@ -1028,6 +1051,117 @@ test("a late save of a ring refreshes the rings, but does not close a newer edit
   await page.getByRole("button", { name: "Volver" }).click();
   await rings(page).getByRole("button", { name: /Ver más/ }).click();
   await expect(rings(page).getByRole("button", { name: "tarde" })).toBeVisible();
+});
+
+test("a step change during a late save keeps the editor open, and the next save updates the same ring", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  for (const tool of ["Comprimir PDF", "Rotar PDF"]) {
+    await page.getByLabel("Agregar un paso").selectOption({ label: tool });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  }
+  const saved = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Quitar el paso 2, Rotar PDF" }).click();
+  await saved;
+  await expect(page.getByRole("heading", { name: "Nuevo ring", level: 1 })).toBeVisible();
+  await expect(page.locator(".step")).toHaveCount(1);
+  const again = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await again;
+  await expect(page.getByRole("heading", { name: "Ringus" })).toBeVisible();
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!) as { name: string; steps: unknown[] }[]);
+  expect(stored.filter((ring) => ring.name === "tarde").map((ring) => ring.steps.length)).toEqual([1]);
+});
+
+test("a late inspection after a ring save does not replace the tools of newer files", async ({ page }) => {
+  await page.goto("/");
+  const first = logged(page, "inspected", "tarde.pdf");
+  await choose(page, "tarde.pdf");
+  await first;
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("Otro");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const late = logged(page, "inspected", "tarde.pdf");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.getByRole("button", { name: "Quitar archivos" }).click();
+  await choose(page, "solo.docx");
+  await expect(page.getByRole("button", { name: "A Markdown" }).first()).toBeEnabled();
+  await late; // The page uses the late result in the same task, before the next check of the test.
+  await expect(page.getByRole("button", { name: "Comprimir PDF" })).toBeDisabled();
+});
+
+test("the mini window runs the ring that Rust checked, also when the ring changes during and after the inspection", async ({ page }) => {
+  await page.goto("/mini.html");
+  const ring = (tool: string) => [{ id: "r1", name: "Ring1", command: "ring1", steps: [{ tool, options: {} }] }];
+  await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("image_to_pdf"));
+  await choose(page, "tarde.pdf");
+  // During the slow inspection: Rust reads this version.
+  await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("compress"));
+  await expect(page.getByRole("button", { name: "Ring1" })).toBeVisible();
+  await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("rotate"));
+  const ran = logged(page, "run");
+  await page.getByRole("button", { name: "Ring1" }).click();
+  expect((await ran).text()).toContain("run compress");
+});
+
+test("a second click on save during a late save does not make a copy of a new ring", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde dos");
+  // A new step draws the editor again, with an enabled save button.
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Rotar PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await saved;
+  // The editor stays open with the changes. The saved ring keeps its command, also after the new name.
+  await expect(page.getByLabel("Nombre en la terminal")).toHaveValue("tarde");
+  // The next save updates the same ring. A second save of the first click would also log "tarde dos", and earlier.
+  const updated = logged(page, "save_ring", "tarde dos");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await updated;
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!) as { name: string; command: string }[]);
+  expect(stored.filter((ring) => ring.name.startsWith("tarde")).map((ring) => [ring.name, ring.command])).toEqual([["tarde dos", "tarde"]]);
+});
+
+test("typing in the name during a late save: the focus and the text stay, and the command stays", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  const name = page.getByLabel("Nombre", { exact: true });
+  await name.fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await name.focus();
+  await page.keyboard.type(" dos");
+  await saved;
+  await expect(page.getByLabel("Nombre en la terminal")).toHaveValue("tarde");
+  await expect(name).toBeFocused();
+  await page.keyboard.type(" tres");
+  await expect(name).toHaveValue("tarde dos tres");
+});
+
+test("a save that fails after a step change shows its error on the editor of the page", async ({ page }) => {
+  await page.goto("/");
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  // Another window saves a ring with the same command: the app does not know it yet, Rust refuses the save.
+  await page.evaluate(() => localStorage.setItem("rings", JSON.stringify([{ id: "x", name: "Otro", command: "tarde", steps: [{ tool: "compress", options: {} }] }])));
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Rotar PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await expect(page.locator(".ring-panel > .error")).toHaveText("No se pudo guardar. Revisá el orden de los pasos y las opciones.");
 });
 
 test("file cards: the focus stays on an enabled button after a move to the edge", async ({ page }) => {

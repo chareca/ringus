@@ -124,6 +124,12 @@ test("the mock: a file with restrictions, as in tools.rs (NEW_ENCRYPTION)", asyn
   await expect(unlock(["/restringido.pdf"])).resolves.toHaveLength(1);
   await expect(unlock(["/nocopia.pdf"], "otra")).resolves.toHaveLength(1);
   await expect(unlock(["/protegido-restringido.pdf"])).rejects.toBe("password_required");
+  // The output of unlock has no restrictions and no password, also when its name says so.
+  expect(nextTools(["/restringido-unlock.pdf"], [])).toContain("protect");
+  expect(nextTools(["/restringido.pdf"], [])).not.toContain("protect");
+  await expect(unlock(["/protegido.pdf"], "1234")).resolves.toEqual(["/protegido-unlock.pdf"]);
+  expect(nextTools(["/protegido-unlock.pdf"], [])).toContain("protect");
+  await expect(mock.run({ id: "c", tool: "compress", inputs: ["/protegido-unlock.pdf"], options: {} }, () => {})).resolves.toHaveLength(1);
   await expect(mock.run({ ...job("unlock", ["merge"]), inputs: ["/protegido-restringido.pdf", "/protegido.pdf"] }, () => {})).resolves.toHaveLength(1);
 });
 
@@ -133,7 +139,22 @@ test("the mock: noCopy only for a PDF without a password that does not permit co
   expect(files.map((file) => file.noCopy)).toEqual([true, false, false, false]);
   // A file without copies has restrictions.
   expect(nextTools(["/nocopia.pdf"], [])).not.toContain("protect");
+  // The rings that fit come with their definitions.
+  const { rings: fit } = await mock.inspect(["/a.pdf", "/b.pdf"]);
+  expect(fit.map((ring) => ring.steps.map((step) => step.tool))).toContainEqual(["merge", "compress"]);
   vi.unstubAllGlobals();
+  // Progress.notice: one time, for a locked file too, and not after unlock.
+  const notices = async (tool: string, inputs: string[], then: string[] = []) => {
+    const seen: (string | undefined)[] = [];
+    // oxlint-disable-next-line unicorn/no-thenable -- The contract names the field "then". It is a list, not a function.
+    await mock.run({ id: "n", tool, inputs, options: {}, password: "1234", then: then.map((one) => ({ tool: one, options: {} })) }, (p) => p.notice && seen.push(p.notice));
+    return seen;
+  };
+  expect(await notices("pdf_to_image", ["/protegido-nocopia.pdf"])).toEqual(["no_copy"]);
+  expect(await notices("pdf_to_image", ["/nocopia.pdf"])).toEqual(["no_copy"]);
+  expect(await notices("pdf_to_image", ["/b.pdf"])).toEqual([]);
+  expect(await notices("compress", ["/nocopia.pdf"])).toEqual([]);
+  expect(await notices("unlock", ["/protegido-nocopia.pdf"], ["pdf_to_image"])).toEqual([]);
 });
 
 test("the notice of PDF to image: a file without copies, and pdf_to_image after a step that is not unlock", () => {

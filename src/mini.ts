@@ -5,15 +5,13 @@ import type { Inspection, Ring, Tool } from "./contract";
 import { h } from "./dom";
 import { setLang, t } from "./i18n";
 import { ring } from "./ring";
-import { chain, copyNotice, secrets } from "./rings";
+import { chain, secrets } from "./rings";
 import { start, toCode } from "./run";
 import { defaults, describe, filesLabel, name, whyNot } from "./tools";
 
 const main = document.querySelector("main")!;
 const notice = document.querySelector<HTMLElement>("#notice")!;
 let found: Inspection = { files: [], tools: [], rings: [] };
-/** My Rings. The main window can change them, so each inspection reads them again. */
-let rings: Ring[] = [];
 let busy = false;
 /** The selection that Rust inspects now. A result for an older selection is late. */
 let asked: string[] | undefined;
@@ -65,8 +63,8 @@ async function inspect(added: string[]) {
   if (busy) return sayWait();
   notice.textContent = t("mini.looking");
   const request = (asked = [...new Set([...(asked ?? (finished ? [] : paths())), ...waiting])]);
-  // Without rings, the tools still work.
-  const result = await Promise.all([backend.inspect(request), backend.listRings().catch(() => [])]).catch((error: unknown) => {
+  // The rings that fit come with the inspection, with the definitions that Rust checked.
+  const result = await backend.inspect(request).catch((error: unknown) => {
     if (asked === request) asked = undefined;
     for (const path of request) waiting.delete(path); // If not, the next inspection fails too.
     notice.textContent = t(`error.${toCode(error)}`);
@@ -76,10 +74,10 @@ async function inspect(added: string[]) {
   asked = undefined;
   if (busy) return sayWait();
   for (const path of request) waiting.delete(path);
-  [found, rings] = result;
+  found = result;
   finished = false;
   const fitting = found.tools.flatMap((id) => tools.find((tool) => tool.id === id) ?? []);
-  const fittingRings = found.rings.flatMap((id) => rings.find((item) => item.id === id) ?? []);
+  const fittingRings = found.rings;
   if (!fitting.length && !fittingRings.length) {
     return state(() => show(true, [h("p", {}, describe(found.files)), h("p", {}, whyNot(found.files)), button(t("mini.new"), empty, "link")]));
   }
@@ -139,19 +137,18 @@ async function use(tool: Tool, saved?: Ring) {
     progress(part);
   });
   const job = start({ tool, files: paths(), options: steps ? steps.first.options : defaults(tool), rest: steps?.rest, joins: steps?.joins, progress });
-  const { outputs, failures } = await job.done;
+  // This window runs a quick tool without a screen before it, so the notice of "no copy" comes with the result.
+  const { outputs, failures, noCopy } = await job.done;
   busy = false;
   finished = true;
   asked = undefined; // A late inspection does not replace a result.
 
   const [failure] = failures;
-  // This window runs a quick tool without a screen, so the notice of "no copy" comes with the result.
-  const copied = outputs.length > 0 && copyNotice(found.files, saved ? saved.steps.map((step) => step.tool) : [tool.id]);
   const title = !failure ? "title" : outputs.length ? "partial" : failure.code === "cancelled" ? "cancelled" : "failed";
   state(() => {
     const result = outputs.length === 1 ? filesLabel([{ path: outputs[0]!, kind: "pdf", locked: false, noCopy: false }]) : h("p", {}, t("mini.new_files", { count: outputs.length }));
     show(false, [h("h1", { className: "big" }, t(`done.${title}`)), ...(outputs.length ? [result] : [])],
-      ...(copied ? [h("p", { className: "hint" }, t("notice.no_copy"))] : []),
+      ...(outputs.length > 0 && noCopy ? [h("p", { className: "hint" }, t("notice.no_copy"))] : []),
       ...(outputs.length ? [button(t("done.reveal"), () => void backend.reveal(outputs), "cta")] : []),
       ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), button(t("mini.main"), () => void handoff(target, failures.flatMap((f) => f.files)), "secondary")] : []),
       button(t(waiting.size ? "handoff.open" : "mini.new"), empty, outputs.length || failure ? "link" : "cta"));

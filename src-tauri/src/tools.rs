@@ -105,7 +105,8 @@ pub struct FileInfo {
 pub struct Inspection {
     pub files: Vec<FileInfo>,
     pub tools: Vec<&'static str>,
-    pub rings: Vec<String>,
+    /// The rings that fit all the files, from the same read of the rings as the check.
+    pub rings: Vec<Ring>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -145,6 +146,17 @@ pub struct Job {
 pub struct Progress {
     pub done: usize,
     pub total: usize,
+    /// Comes one time in a job, in a progress message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<Notice>,
+}
+
+/// NoCopy: pdf_to_image opened a file whose restrictions do not permit copies; it converts it anyway.
+/// inspect cannot see the restrictions of a locked file, so the worker reports them.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Notice {
+    NoCopy,
 }
 
 pub const MAX_FILES: usize = 1000;
@@ -562,9 +574,10 @@ impl Files {
                             _ => None,
                         };
                         match parts {
+                            // MAX_FILES + 1: more files than a later step accepts, so that step does not fit.
                             Some(parts) => (
-                                (self.count.0 * parts).min(MAX_FILES),
-                                (self.count.1.saturating_mul(parts)).min(MAX_FILES),
+                                (self.count.0.saturating_mul(parts)).min(MAX_FILES + 1),
+                                (self.count.1.saturating_mul(parts)).min(MAX_FILES + 1),
                             ),
                             None => (self.count.0, MAX_FILES),
                         }

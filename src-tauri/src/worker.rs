@@ -30,7 +30,7 @@ use crate::{
     copy::Source,
     inline,
     jobs::{Reply, Request},
-    tools::{self, ErrorCode, Failure, Job, Kind, Page, Progress, parse_pages},
+    tools::{self, ErrorCode, Failure, Job, Kind, Notice, Page, Progress, parse_pages},
 };
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -133,6 +133,7 @@ fn answer(request: Request) -> Result<Value> {
                 job: &job,
                 folder,
                 names: Vec::new(),
+                noticed: false,
             };
             run.all()?;
             json!(run.names)
@@ -506,6 +507,8 @@ struct Run<'a> {
     job: &'a Job,
     folder: PathBuf,
     names: Vec<String>,
+    /// The job sent its notice (one time for each job).
+    noticed: bool,
 }
 
 impl Run<'_> {
@@ -527,10 +530,15 @@ impl Run<'_> {
 
     /// `part` goes from 0 to 1 in each input.
     fn step(&self, input: usize, part: f32) {
+        self.progress(input, part, None);
+    }
+
+    fn progress(&self, input: usize, part: f32, notice: Option<Notice>) {
         let done = ((input as f32 + part) * 100.0) as usize;
         send(&Reply::Progress(Progress {
             done,
             total: self.job.inputs.len() * 100,
+            notice,
         }));
     }
 
@@ -749,7 +757,14 @@ impl Run<'_> {
                 }
                 return Ok(());
             }
-            "pdf_to_image" => return self.images(index, input, &pdf),
+            "pdf_to_image" => {
+                // Also a locked file, which inspect cannot examine. After unlock, the file has all permissions.
+                if !permissions.contains(Permission::COPY) && !self.noticed {
+                    self.noticed = true;
+                    self.progress(index, 0.0, Some(Notice::NoCopy));
+                }
+                return self.images(index, input, &pdf);
+            }
             "to_markdown" => return self.markdown(input),
             "rotate" => {
                 let angle: i32 = job

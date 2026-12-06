@@ -154,8 +154,10 @@ function homeScreen() {
   }
 
   function myRings() {
-    const active = (item: Ring) => !files.length || found.rings.includes(item.id);
-    const list = shown(rings, active, allRings).map((item) =>
+    // With files: the rings that fit, with the definitions that Rust checked.
+    const checked = (item: Ring) => found.rings.find((one) => one.id === item.id);
+    const active = (item: Ring) => !files.length || checked(item) !== undefined;
+    const list = shown(files.length ? rings.map((item) => checked(item) ?? item) : rings, active, allRings).map((item) =>
       h("li", {}, h("button", { type: "button", className: "pick", disabled: !active(item), title: item.steps.map((step) => t(`tool.${step.tool}`)).join(" → "), onclick: () => showTool(item) }, item.name)));
     const more = rings.length > 3 && h("button", {
       type: "button",
@@ -200,12 +202,14 @@ function homeScreen() {
 
 /** A tool, or a ring: a ring asks only for the passwords of its steps and of the locked files. */
 function toolScreen(current: Open) {
+  // A ring runs the definition that Rust checked for these files. A ring that does not fit stays as it is, and its screen says why.
+  if (isRing(current)) current = found.rings.find((one) => one.id === current.id) ?? current;
   const checks: (() => boolean)[] = []; // Each one shows its error and returns false if the value is not correct.
   const saved = isRing(current) ? current : undefined;
   const label = title(current);
   const problem = h("p", { className: "error", role: "alert" });
   const work = h("div", { className: "work" }, fileList(current));
-  const fits = saved ? found.rings.includes(saved.id) : found.tools.includes(current.id);
+  const fits = saved ? found.rings.includes(saved) : found.tools.includes(current.id);
   const need = saved ? t("needs.ring") : t(`needs.${current.id}`);
   const blocked = () => (!files.length ? t("files.missing") : fits ? "" : need.startsWith("needs.") ? t("needs.other") : need);
   const submit = h("button", { className: "cta" }, saved ? t("ring.use") : label);
@@ -378,6 +382,8 @@ function fileList(current: Open) {
 let editing: Ring | undefined;
 /** Drafts with a command name of their own: it does not follow the name. A saved ring keeps its command, because scripts use it. */
 const ownCommand = new WeakSet<Ring>();
+/** Drafts with a pending save. A step change draws the editor again with an enabled button, so a second click is ignored here. */
+const saving = new WeakSet<Ring>();
 
 /** from: the ring screen that opened the editor. A new ring has no `from`. */
 function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from ?? { id: "", name: "", command: "", steps: [] })) {
@@ -394,7 +400,7 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
   };
 
   // The command name: `ringus ring <command>`. It follows the name until the user edits it. Rust checks it again.
-  const { el: commandField, input: commandInput, setError: commandError } = field(t("ring.command"), "", { value: draft.command, maxLength: 40, autocomplete: "off", spellcheck: false });
+  const { el: commandField, input: commandInput, setError: commandError } = field(t("ring.command"), "", { className: "command", value: draft.command, maxLength: 40, autocomplete: "off", spellcheck: false });
   const commandHint = commandField.querySelector(".hint")!;
   commandHint.classList.add("code");
   const showCommand = () => (commandHint.textContent = t("ring.command.hint", { command: draft.command || "…" }));
@@ -555,22 +561,45 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     problem.textContent = "";
     if (checks.map((check) => check()).includes(false)) return form.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
     if (!draft.steps.length) return void (problem.textContent = t("ring.no_steps"));
+    if (saving.has(draft)) return; // A second save of a new ring would make a copy.
+    saving.add(draft);
     save.disabled = true;
+    // A step change during the save draws the editor again: the messages go to the elements on the page now.
+    const say = (text: string) => editing === draft && (app.querySelector(".ring-panel > .error")!.textContent = text);
     try {
       const bad = await checkOrder();
       if (bad >= 0) {
-        problem.textContent = t("ring.order_problem");
+        say(t("ring.order_problem"));
         return app.querySelector<HTMLElement>(`#step-${bad}`)?.parentElement?.querySelector<HTMLElement>("button:enabled")?.focus();
       }
-      const ring = await backend.saveRing({ ...draft, name: draft.name.trim(), steps: draft.steps.map(normal) });
+      const sent = () => JSON.stringify({ ...draft, name: draft.name.trim(), steps: draft.steps.map(normal) });
+      const before = sent();
+      const ring = await backend.saveRing(JSON.parse(before));
       await reload();
       if (editing !== draft) return redrawHome(); // The user left this editor during the save.
+      if (sent() !== before) {
+        // The user changed the draft during the save: the editor stays open with the changes. The next save updates this ring.
+        // The saved ring keeps its command, because scripts use it: a name change does not change it now.
+        draft.id = ring.id;
+        if (!ownCommand.has(draft) && draft.command !== ring.command) {
+          // No new drawing: the user can be in the middle of typing, and the focus must stay.
+          draft.command = ring.command;
+          const input = app.querySelector<HTMLInputElement>(".ring-panel input.command");
+          if (input) {
+            input.value = ring.command;
+            document.getElementById(`${input.id}-hint`)!.textContent = t("ring.command.hint", { command: ring.command });
+          }
+        }
+        ownCommand.add(draft);
+        return void (notice.textContent = t("ring.saved", { name: ring.name }));
+      }
       leave(from ? (rings.find((item) => item.id === ring.id) ?? undefined) : undefined);
       notice.textContent = t("ring.saved", { name: ring.name });
     } catch (error) {
       const code = toCode(error);
-      if (editing === draft) problem.textContent = code === "invalid_option" ? t("ring.invalid") : t(`error.${code}`);
+      say(code === "invalid_option" ? t("ring.invalid") : t(`error.${code}`));
     } finally {
+      saving.delete(draft);
       save.disabled = false;
     }
   };
@@ -591,7 +620,10 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
   /** The new rings. With files, the rings that fit them change too. */
   async function reload() {
     rings = await backend.listRings();
-    if (files.length) found = await backend.inspect(files);
+    const request = files;
+    if (!request.length) return;
+    const result = await backend.inspect(request);
+    if (files === request) found = result; // If not, the selection changed during the inspection: its result is late.
   }
 
   const label = t(from ? "ring.title_edit" : "ring.title_new");
@@ -706,16 +738,20 @@ async function run(current: Open, inputs: string[], outputDir?: string) {
       if (shown !== group) file.replaceChildren(filesLabel(infos((shown = group))));
     },
   });
-  const { outputs, failures } = await job.done;
-  resultScreen(current, outputs, failures);
+  const before = copyNotice(infos(inputs), isRing(current) ? current.steps.map((step) => step.tool) : [current.id]);
+  const { outputs, failures, noCopy } = await job.done;
+  resultScreen(current, outputs, failures, false, noCopy && !before); // The tool screen showed the notice before the run.
   // The user closed the password dialog: there is no result to read.
   if ((handed || waiting.size) && !outputs.length && failures.every(({ code }) => code === "password_required" || code === "wrong_password")) await resume();
 }
 
 // Result
 
-/** opening: the failure occurred before the user started the tool, so "try again" opens the tool. */
-function resultScreen(current: Open, outputs: string[], failures: Failure[], opening = false) {
+/**
+ * opening: the failure occurred before the user started the tool, so "try again" opens the tool.
+ * noCopy: Rust converted a file that does not permit copies, and the screen before did not say it.
+ */
+function resultScreen(current: Open, outputs: string[], failures: Failure[], opening = false, noCopy = false) {
   const codes = [...new Set(failures.map((failure) => failure.code))];
   const title = !codes.length ? "title" : outputs.length ? "partial" : codes.every((code) => code === "cancelled") ? "cancelled" : "failed";
 
@@ -742,6 +778,7 @@ function resultScreen(current: Open, outputs: string[], failures: Failure[], ope
       outputs.length > 0 && h("section", {},
         h("h2", {}, t("done.files")),
         h("ul", {}, ...outputs.map((file) => h("li", { title: file }, name(file)))),
+        noCopy && h("p", { className: "hint" }, t("notice.no_copy")),
         h("div", { className: "buttons" },
           button(t("done.reveal"), () => void backend.reveal(outputs), "cta"),
           // A chain without a saved ring: the new files go to the home screen, with the tools that fit them.

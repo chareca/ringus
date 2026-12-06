@@ -14,7 +14,7 @@ use std::{
 use mupdf::{Colorspace, ImageFormat, Pixmap, pdf::PdfDocument};
 use ringus::{
     jobs::{Jobs, Request},
-    tools::{ErrorCode, Job, Kind, MAX_VALUE, Ring, Step},
+    tools::{ErrorCode, Job, Kind, MAX_FILES, MAX_VALUE, Notice, Ring, Step},
 };
 
 const APP: &str = env!("CARGO_BIN_EXE_ringus");
@@ -1159,6 +1159,16 @@ fn unlock_frees_the_file_and_no_copy_gets_a_note() {
         (0, note.to_owned())
     );
     assert_eq!(ringus("pdf_to_image", "plain.pdf"), (0, String::new()));
+    let output = app(&dir)
+        .args(["pdf_to_image", "plain.pdf", "restricted.pdf"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "note: one of the files does not allow copying; Ringus converts it anyway.\n"
+    );
     // unlock of a file with restrictions on the command line: no password, no question (stdin is empty).
     assert_eq!(ringus("unlock", "restricted.pdf"), (0, String::new()));
     let open = dir.join("restricted-unlocked.pdf");
@@ -1170,6 +1180,64 @@ fn unlock_frees_the_file_and_no_copy_gets_a_note() {
             .get_dict("Encrypt")
             .unwrap()
             .is_none()
+    );
+
+    // The worker sends the notice also for a locked file (inspect cannot see it), one time for each job.
+    let notices = |job: Job| {
+        let count = Cell::new(0);
+        let result = jobs(&dir).run(job, |step| {
+            if step.notice == Some(Notice::NoCopy) {
+                count.set(count.get() + 1);
+            }
+        });
+        assert!(result.is_ok(), "{result:?}");
+        count.get()
+    };
+    let with_password = |job: Job| Job {
+        password: Some("1".into()),
+        ..job
+    };
+    let images = [("dpi", "150")];
+    assert_eq!(
+        notices(with_password(crate::job(
+            "pdf_to_image",
+            &[&locked, &restricted],
+            &images
+        ))),
+        1
+    );
+    // The log records the decision, without the names of the files.
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    let line = log
+        .lines()
+        .find(|line| line.contains(r#""event":"notice""#))
+        .unwrap();
+    assert!(line.contains(r#""notice":"no_copy""#) && line.contains(r#""tool":"pdf_to_image""#));
+    assert!(!line.contains(".pdf"), "{line}");
+    assert_eq!(notices(crate::job("pdf_to_image", &[&plain], &images)), 0);
+    assert_eq!(
+        notices(with_password(chain(
+            "unlock",
+            &[&locked],
+            &[("pdf_to_image", &images)]
+        ))),
+        0
+    );
+    // The command line gives the note one time, with the name of the file.
+    let mut command = app(&dir);
+    command
+        .args(["pdf_to_image", "locked.pdf", "--password-stdin"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"1\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "note: locked.pdf does not allow copying; Ringus converts it anyway.\n"
     );
 }
 
@@ -2136,9 +2204,9 @@ fn clean_removes_the_metadata_of_photos() {
     };
     let only = jobs.save_ring(only).unwrap().id;
     let found = jobs.inspect(vec![gif.clone()]).unwrap();
-    assert!(!found.tools.contains(&"clean") && !found.rings.contains(&only));
+    assert!(!found.tools.contains(&"clean") && !ring_ids(&found.rings).contains(&only));
     let found = jobs.inspect(vec![jpeg.clone(), png.clone()]).unwrap();
-    assert!(found.tools.contains(&"clean") && found.rings.contains(&only));
+    assert!(found.tools.contains(&"clean") && ring_ids(&found.rings).contains(&only));
     assert!(
         !jobs
             .inspect(vec![gif.clone(), png.clone()])
@@ -2917,6 +2985,56 @@ fn the_copies_of_shared_forms_have_a_limit() {
     let other = shared("other.pdf", 1, b"0 0 9 9 re f", "0.5");
     let result = none.run(job("clean", &[&other], &[]), |_| {});
     assert_eq!(result, Err(ErrorCode::FileTooLarge));
+    // `pages` pages with different resources share one /XObject map (an indirect object) with one form.
+    // Each page after the first gets a copy of the form and a copy of the map: 2 copies.
+    // `extra`: more entries in the map (references to the content stream).
+    let maps = |name: &str, pages: usize, extra: usize| {
+        let kids: String = (0..pages).map(|n| format!("{} 0 R ", 40 + n)).collect();
+        let mut objects: Vec<(usize, Vec<u8>)> = vec![
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (
+                2,
+                format!("<</Type/Pages/Kids[{kids}]/Count {pages}/MediaBox[0 0 100 100]>>")
+                    .into_bytes(),
+            ),
+            (4, data_stream("", b"/F0 Do")),
+            (20, form_stream(b"")),
+            (
+                30,
+                format!(
+                    "<</F0 20 0 R{}>>",
+                    (0..extra)
+                        .map(|n| format!("/P{n} 4 0 R"))
+                        .collect::<String>()
+                )
+                .into_bytes(),
+            ),
+        ];
+        for n in 0..pages {
+            objects.push((40 + n, format!("<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</XObject 30 0 R/ExtGState<</A<</CA 0.{n}>>>>>>>>").into_bytes()));
+        }
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for (number, object) in &objects {
+            pdf.extend(format!("{number} 0 obj ").bytes());
+            pdf.extend(object);
+            pdf.extend(b" endobj\n");
+        }
+        pdf.extend(b"trailer <</Root 1 0 R>>\n");
+        write(&dir, name, pdf)
+    };
+    // 4 pages: 6 copies. 7 pages: 6 copies of the form, and 6 of the map.
+    assert!(clean(&maps("maps4.pdf", 4, 0)).is_ok());
+    assert_eq!(
+        clean(&maps("maps7.pdf", 7, 0)),
+        Err(ErrorCode::FileTooLarge)
+    );
+    assert!(last_log().contains("content (copies)"));
+    // 2 pages: 2 copies, but the copy of a map with 150 entries is over 1000 bytes.
+    assert_eq!(
+        clean(&maps("long-map.pdf", 2, 150)),
+        Err(ErrorCode::FileTooLarge)
+    );
+    assert!(last_log().contains("content (copies)"));
     // Below the limits: 3 empty forms give 3 copies.
     assert!(clean(&shared("few.pdf", 3, b"", "0.5")).is_ok());
     // 20 empty forms: 20 copies of 0 bytes of data.
@@ -3269,9 +3387,9 @@ fn rings_fit_as_the_app_runs_them() {
             ("merge", &[]),
         ],
     );
-    let found = jobs.inspect(vec![a.clone(), b.clone()]).unwrap().rings;
+    let found = ring_ids(&jobs.inspect(vec![a.clone(), b.clone()]).unwrap().rings);
     assert!(found.contains(&organize));
-    let found = jobs.inspect(vec![b.clone()]).unwrap().rings;
+    let found = ring_ids(&jobs.inspect(vec![b.clone()]).unwrap().rings);
     assert!(found.contains(&two) && !found.contains(&one), "{found:?}");
     // In the mode "each", a page list has no effect: a job and a new ring with one are not valid.
     let each_with_pages = ring(
@@ -3293,12 +3411,7 @@ fn rings_fit_as_the_app_runs_them() {
             &[("split", &[("mode", "each")]), ("merge", &[])],
         ))
         .unwrap();
-    assert!(
-        jobs.inspect(vec![b.clone()])
-            .unwrap()
-            .rings
-            .contains(&each.id)
-    );
+    assert!(ring_ids(&jobs.inspect(vec![b.clone()]).unwrap().rings).contains(&each.id));
     // A file of an earlier build can have one: Rust removes it when it loads the file, with a log line.
     let file = dir.join("config/rings.json");
     let text = fs::read_to_string(&file).unwrap();
@@ -3310,12 +3423,7 @@ fn rings_fit_as_the_app_runs_them() {
     let loaded = jobs.list_rings().unwrap();
     let loaded = loaded.iter().find(|ring| ring.id == each.id).unwrap();
     assert!(!loaded.steps[0].options.contains_key("pages"));
-    assert!(
-        jobs.inspect(vec![b.clone()])
-            .unwrap()
-            .rings
-            .contains(&each.id)
-    );
+    assert!(ring_ids(&jobs.inspect(vec![b.clone()]).unwrap().rings).contains(&each.id));
     let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
     assert!(log.contains("option without effect"), "{log}");
 }
@@ -4020,6 +4128,10 @@ fn a_queued_cancel_starts_no_worker() {
     assert!(is_clean(&dir));
 }
 
+fn ring_ids(rings: &[Ring]) -> Vec<String> {
+    rings.iter().map(|ring| ring.id.clone()).collect()
+}
+
 fn ring(name: &str, steps: &[(&str, &[(&str, &str)])]) -> Ring {
     let job = chain("x", &[], steps);
     Ring {
@@ -4028,6 +4140,34 @@ fn ring(name: &str, steps: &[(&str, &[(&str, &str)])]) -> Ring {
         name: name.into(),
         steps: job.then.unwrap(),
     }
+}
+
+/// split with ranges gives a known number of files. A later merge fits only up to MAX_FILES files.
+#[test]
+fn split_then_merge_has_a_file_limit() {
+    let pdf = || ringus::tools::FileInfo {
+        path: String::new(),
+        kind: Kind::Pdf,
+        locked: false,
+        restricted: false,
+        other_image: false,
+        no_copy: false,
+    };
+    let files = [pdf(), pdf()];
+    let fits = |parts: usize| {
+        let pages = vec!["1"; parts].join(",");
+        let ring = ring(
+            "x",
+            &[
+                ("split", &[("mode", "ranges"), ("pages", &pages)]),
+                ("merge", &[]),
+            ],
+        );
+        ringus::tools::ring_fits(&files, &ring)
+    };
+    // 2 files x 500 parts: exactly MAX_FILES files. 2 x 501: more.
+    assert!(fits(MAX_FILES / 2));
+    assert!(!fits(MAX_FILES / 2 + 1));
 }
 
 #[test]
@@ -4208,12 +4348,20 @@ fn rings_are_saved_and_examined() {
     let all = jobs.list_rings().unwrap();
     let found = jobs.inspect(vec![a.clone(), b.clone()]).unwrap();
     assert_eq!(
-        found.rings,
+        ring_ids(&found.rings),
         ids(&all, &[&all[0].name, &all[2].name, &all[3].name, "Other"])
+    );
+    // inspect gives the full rings, with their steps, in the order of list_rings().
+    assert_eq!(found.rings[0], all[0]);
+    assert!(!found.rings[0].steps.is_empty());
+    let json = serde_json::to_value(&found).unwrap();
+    assert_eq!(
+        json["rings"][0]["steps"],
+        serde_json::to_value(&all[0].steps).unwrap()
     );
     // A photo after clean is not a PDF, so compress and protect cannot follow.
     let found = jobs.inspect(vec![photo.clone()]).unwrap();
-    assert_eq!(found.rings, ids(&all, &[&all[1].name]));
+    assert_eq!(ring_ids(&found.rings), ids(&all, &[&all[1].name]));
 
     // next_tools obeys the order rules.
     let next = |paths: &[&String], steps: &[&str]| {

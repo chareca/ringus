@@ -99,12 +99,12 @@ impl Jobs {
 
     pub fn inspect(&self, paths: Vec<String>) -> Result<Inspection, ErrorCode> {
         let files = self.files(paths)?;
-        // Without the rings, the tools still work.
+        // Without the rings, the tools still work. One read of the rings: the check and the definitions agree.
         let rings = self.list_rings().unwrap_or_default().into_iter();
         let rings = rings.filter(|ring| tools::ring_fits(&files, ring));
         Ok(Inspection {
             tools: tools::fitting(&files),
-            rings: rings.map(|ring| ring.id).collect(),
+            rings: rings.collect(),
             files,
         })
     }
@@ -291,12 +291,25 @@ impl Jobs {
                 step.validate()
                     .map_err(|code| in_step(Failure::new(code, "input check")))?;
             }
+            let (tool, id) = (step.tool.clone(), step.id.clone());
             let progress = |part: Progress| {
+                // The decision of the worker, without names: pdf_to_image ignores "no copy".
+                if let Some(notice) = part.notice {
+                    self.write_log(json!({
+                        "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+                        "level": "info",
+                        "event": "notice",
+                        "tool": tool,
+                        "notice": notice,
+                        "job": id,
+                    }));
+                }
                 progress(match total {
                     1 => part,
                     _ => Progress {
                         done: number * 1000 + part.done * 1000 / part.total.max(1),
                         total: total * 1000,
+                        notice: part.notice,
                     },
                 })
             };

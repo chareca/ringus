@@ -36,6 +36,8 @@ export function start(job: {
   async function all() {
     const outputs: string[] = [];
     const failures: Failure[] = [];
+    /** Rust converted a file that does not permit copies (Progress.notice). */
+    let noCopy = false;
     // A closed window continues its task. An error here must not stop the task.
     await backend.setBusy(true, false).catch(console.error);
     for (const [i, group] of groups.entries()) {
@@ -47,7 +49,10 @@ export function start(job: {
           return backend.run(
             // oxlint-disable-next-line unicorn/no-thenable -- The contract names the field "then". It is a list, not a function.
             { id, tool: job.tool.id, inputs: group, options: job.options, password, outputDir, then: job.rest },
-            (p) => job.progress((i + p.done / (p.total || 1)) / groups.length, group),
+            (p) => {
+              if (p.notice === "no_copy") noCopy = true;
+              job.progress((i + p.done / (p.total || 1)) / groups.length, group);
+            },
           ).catch((error: unknown) => {
             throw stopped ? "cancelled" : error; // Do not ask for a password after a cancel.
           });
@@ -57,7 +62,7 @@ export function start(job: {
       }
     }
     await backend.setBusy(false, failures.length > 0).catch(console.error);
-    return { outputs, failures };
+    return { outputs, failures, noCopy };
   }
 
   return {

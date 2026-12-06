@@ -272,24 +272,27 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
             );
         }
     }
-    // pdf_to_image ignores the restriction "no copy". The user gets a note (not in JSON: stderr has the error).
-    if job.tools().contains(&"pdf_to_image") && job.tool != "unlock" && !args.json {
-        let files = jobs.inspect(args.files.clone()).map(|found| found.files);
-        for file in files.unwrap_or_default() {
-            if file.no_copy {
-                let name = std::path::Path::new(&file.path)
-                    .file_name()
-                    .unwrap_or_default();
-                eprintln!(
-                    "note: {} does not allow copying; Ringus converts it anyway.",
-                    name.to_string_lossy()
-                );
-            }
-        }
-    }
+    // pdf_to_image ignores the restriction "no copy". The worker sends a notice, also for a locked file.
+    // The user gets a note (not in JSON: stderr has the error).
+    let name = match &args.files[..] {
+        [file] => std::path::Path::new(file)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        _ => "one of the files".into(),
+    };
+    // At most one note for the command: a job can run again after a question for the password.
+    let noted = std::cell::Cell::new(false);
     let start = |job: Job| {
         let visible = io::stderr().is_terminal() && !args.json;
         let result = jobs.run(job, |step| {
+            if step.notice == Some(tools::Notice::NoCopy) && !args.json && !noted.replace(true) {
+                if visible {
+                    eprint!("\r     \r");
+                }
+                eprintln!("note: {name} does not allow copying; Ringus converts it anyway.");
+            }
             if visible {
                 eprint!("\r{} %", step.done * 100 / step.total.max(1));
             }

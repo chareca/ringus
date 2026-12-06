@@ -38,7 +38,11 @@ const cancelled = new Set<string>();
 /** "unavez": the first preview fails. */
 const failedOnce = new Set<string>();
 
+/** The outputs of unlock: they have no password and no restrictions, also when their name says so. */
+const unlocked = new Set<string>();
+
 function check(path: string, password?: string): ErrorCode | undefined {
+  if (unlocked.has(path)) return undefined;
   const key = path.includes("protegido2") ? "5678" : "1234";
   if (path.includes("protegido") && password !== key) return password ? "wrong_password" : "password_required";
   return path.includes("roto") ? "damaged_file" : undefined;
@@ -51,10 +55,11 @@ type State = FileInfo & { restricted: boolean };
 function info(path: string, seeAll = false): State {
   const type = path.split(".").pop()!.toLowerCase();
   const kind = type === "pdf" ? "pdf" : ["jpg", "png"].includes(type) ? "image" : ["docx", "xlsx", "html"].includes(type) ? "document" : "unsupported";
+  if (unlocked.has(path)) return { path, kind, locked: false, noCopy: false, restricted: false };
   const locked = path.includes("protegido");
   const pdf = kind === "pdf";
   const restricted = pdf && (path.includes("restringido") || path.includes("nocopia")) && (seeAll || !locked);
-  return { path, kind, locked, noCopy: pdf && !locked && path.includes("nocopia"), restricted };
+  return { path, kind, locked, noCopy: pdf && path.includes("nocopia") && (seeAll || !locked), restricted };
 }
 
 /** These tools write a new encryption, so they refuse a file with restrictions (NEW_ENCRYPTION in tools.rs). */
@@ -105,7 +110,7 @@ function after(files: State[], step: string): State[] {
   const next = files.map((file): State => {
     const kind = step === "clean" ? file.kind : made;
     const pdf = kind === "pdf" && step !== "unlock";
-    return { ...file, kind, locked: (file.locked && pdf) || step === "protect", restricted: (file.restricted && pdf) || step === "restrict" };
+    return { ...file, kind, locked: (file.locked && pdf) || step === "protect", noCopy: file.noCopy && pdf, restricted: (file.restricted && pdf) || step === "restrict" };
   });
   // A joined file has no restrictions: merge refuses them.
   return tools.find((item) => item.id === step)?.joins ? [{ path: "joined.pdf", kind: made, locked: next.some((file) => file.locked), noCopy: false, restricted: false }] : next;
@@ -180,7 +185,7 @@ export const mock: Backend = {
     });
     if (paths.some((path) => path.includes("tarde"))) await wait(700);
     console.info("inspected", paths.map((path) => path.split("/").pop()).join(" ")); // The tests wait for it.
-    return { files, tools: files.length && !paths.some((path) => path.includes("soloring")) ? (nextTools(paths, []) ?? []) : [], rings: files.length ? rings().filter((ring) => fits(paths, ring)).map((ring) => ring.id) : [] };
+    return { files, tools: files.length && !paths.some((path) => path.includes("soloring")) ? (nextTools(paths, []) ?? []) : [], rings: files.length ? rings().filter((ring) => fits(paths, ring)) : [] };
   },
   // The two windows are two pages of the same browser.
   async openMain(handoff) {
@@ -212,8 +217,10 @@ export const mock: Backend = {
     }
     // The worker opens each file, so it also sees the restrictions of a locked file.
     let states = job.inputs.map((path) => info(path, true));
+    let noCopy = false; // Progress.notice: pdf_to_image converts a file that does not permit copies.
     for (const one of steps) {
       if (states.some((file) => file.restricted) && NEW_ENCRYPTION.includes(one.tool)) return fail("restricted");
+      noCopy ||= one.tool === "pdf_to_image" && states.some((file) => file.noCopy);
       states = after(states, one.tool);
     }
     const last = steps.at(-1)!.tool;
@@ -222,12 +229,15 @@ export const mock: Backend = {
     const total = job.inputs[0]!.includes("lento") ? 200 : 10;
     for (let done = 0; done <= total; done++) {
       if (cancelled.has(job.id)) return fail("cancelled");
-      onProgress({ done, total });
+      onProgress(noCopy && done === 0 ? { done, total, notice: "no_copy" } : { done, total });
       await wait(50);
     }
     const joined = steps.some((one) => tools.find((item) => item.id === one.tool)!.joins);
-    return (joined ? job.inputs.slice(0, 1) : job.inputs).map((input) =>
+    const outputs = (joined ? job.inputs.slice(0, 1) : job.inputs).map((input) =>
       (job.outputDir ? `${job.outputDir}/${input.split("/").pop()}` : input).replace(/\.\w+$/, last === "to_markdown" ? ".md" : `-${last}.pdf`));
+    // ponytail: only unlock is recorded; the other outputs still get their state from the name.
+    if (steps.some((one) => one.tool === "unlock") && !steps.some((one) => one.tool === "protect" || one.tool === "restrict")) for (const output of outputs) unlocked.add(output);
+    return outputs;
   },
   nextTools: async (paths, steps) => nextTools(paths, steps) ?? fail("invalid_option"),
   listRings: async () => rings(),

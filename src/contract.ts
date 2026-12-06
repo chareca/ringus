@@ -44,8 +44,8 @@ export type FileInfo = {
 export type Inspection = {
   files: FileInfo[];
   tools: string[];
-  /** The IDs of the rings that fit ALL the files, in the order of list_rings(). */
-  rings: string[];
+  /** The rings that fit ALL the files, with the definitions that Rust checked, in the order of list_rings(). */
+  rings: Ring[];
 };
 
 /** One tool of a chain, with its options. */
@@ -85,7 +85,11 @@ export type Job = {
   then?: Step[];
 };
 
-export type Progress = { done: number; total: number };
+/**
+ * `notice` comes at most one time in a job. "no_copy": pdf_to_image opened a file whose restrictions do not permit
+ * copies; it converts it anyway. It also comes for a locked file, which inspect cannot examine (FileInfo.noCopy is false).
+ */
+export type Progress = { done: number; total: number; notice?: "no_copy" };
 
 /**
  * The mini window sends the files to the main window. `tool` is null when the user only opens the app, or with `ring`.

@@ -526,11 +526,13 @@ pub fn give_resources(pdf: &mut PdfDocument) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
-        // The map gets its own copy: other resources can share it.
+        // The map gets its own copy: other resources can share it. The copy counts in the limits.
+        // The copy is direct, so its text is the dictionary (a shared map is an indirect reference).
         let mut map = value
             .get_dict("XObject")?
             .ok_or_else(|| Failure::new(ErrorCode::Internal, "content (form)"))?
             .copy_dict()?;
+        copies.add(map.to_string().len())?;
         for (name, copy) in changes {
             map.dict_put(name, target.new_indirect(copy, 0)?)?;
         }
@@ -749,12 +751,21 @@ impl Copies {
         Ok(())
     }
 
+    /// Counts one more copy of this number of bytes.
+    fn add(&mut self, bytes: usize) -> Result<()> {
+        self.count += 1;
+        if self.count > self.max_count {
+            return Err(Failure::new(ErrorCode::FileTooLarge, "content (copies)"));
+        }
+        self.charge(bytes)
+    }
+
     /// A new stream with the dictionary and the raw data of a stream.
     fn copy(&mut self, pdf: &mut PdfDocument, stream: &PdfObject) -> Result<PdfObject> {
         let too_large = || Failure::new(ErrorCode::FileTooLarge, "content (copies)");
-        self.count += 1;
+        self.add(0)?;
         let dict = stream.copy_dict()?;
-        self.bytes += dict.to_string().len();
+        self.charge(dict.to_string().len())?;
         // The length before the read: the read reserves it. The data can be longer (MuPDF finds endstream).
         let length = stream
             .get_dict("Length")?
@@ -763,7 +774,7 @@ impl Copies {
             .transpose()?
             .unwrap_or(0)
             .max(0) as usize;
-        if self.count > self.max_count || self.bytes.saturating_add(length) > self.max_bytes {
+        if self.bytes.saturating_add(length) > self.max_bytes {
             return Err(too_large());
         }
         let data = stream.read_raw_stream()?;
