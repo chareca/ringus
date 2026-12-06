@@ -1164,6 +1164,58 @@ test("a save that fails after a step change shows its error on the editor of the
   await expect(page.locator(".ring-panel > .error")).toHaveText("No se pudo guardar. Revisá el orden de los pasos y las opciones.");
 });
 
+test("a new order of the file cards during the refresh after a save keeps the refreshed rings", async ({ page }) => {
+  await page.goto("/");
+  const first = logged(page, "inspected", "tarde.pdf");
+  await choose(page, "tarde.pdf", "b.pdf");
+  await first;
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("Otro");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const refreshed = logged(page, "inspected", "tarde.pdf");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.getByRole("button", { name: "Unir PDF", exact: true }).click();
+  await page.getByRole("button", { name: "Mover b.pdf antes" }).click();
+  await refreshed; // The page uses the result in the same task, before the next check of the test.
+  await page.getByRole("button", { name: "Volver" }).click();
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await expect(rings(page).getByRole("button", { name: "Otro" })).toBeEnabled();
+});
+
+test("a save that works and a refresh that fails: the next save updates the same ring", async ({ page }) => {
+  await page.goto("/");
+  // The first read of the rings after each save fails.
+  await page.evaluate(() => {
+    const { getItem, setItem } = Storage.prototype;
+    let fail = false;
+    Storage.prototype.setItem = function (key, value) {
+      setItem.call(this, key, value);
+      if (key === "rings") fail = true;
+    };
+    Storage.prototype.getItem = function (key) {
+      if (key === "rings" && fail) {
+        fail = false;
+        throw new Error("The disk is not available");
+      }
+      return getItem.call(this, key);
+    };
+  });
+  await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde");
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator(".ring-panel > .error")).not.toBeEmpty();
+  await page.getByLabel("Nombre", { exact: true }).fill("tarde dos");
+  const saved = logged(page, "save_ring", "tarde dos");
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await saved;
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("rings")!) as { name: string; command: string }[]);
+  expect(stored.filter((ring) => ring.name.startsWith("tarde")).map((ring) => [ring.name, ring.command])).toEqual([["tarde dos", "tarde"]]);
+});
+
 test("file cards: the focus stays on an enabled button after a move to the edge", async ({ page }) => {
   await page.goto("/");
   await choose(page, "a.pdf", "b.pdf", "c.pdf");

@@ -572,27 +572,27 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
         say(t("ring.order_problem"));
         return app.querySelector<HTMLElement>(`#step-${bad}`)?.parentElement?.querySelector<HTMLElement>("button:enabled")?.focus();
       }
-      const sent = () => JSON.stringify({ ...draft, name: draft.name.trim(), steps: draft.steps.map(normal) });
+      // Without the id: the save gives it, and the comparison below looks only for changes of the user.
+      const sent = () => JSON.stringify({ ...draft, id: undefined, name: draft.name.trim(), steps: draft.steps.map(normal) });
       const before = sent();
-      const ring = await backend.saveRing(JSON.parse(before));
+      const ring = await backend.saveRing({ ...JSON.parse(before), id: draft.id });
+      // At once, so that a failed reload does not lose them: the next save updates this ring.
+      // The saved ring keeps its command, because scripts use it: a name change does not change it now.
+      draft.id = ring.id;
+      if (!ownCommand.has(draft) && draft.command !== ring.command) {
+        // No new drawing: the user can be in the middle of typing, and the focus must stay.
+        draft.command = ring.command;
+        const input = editing === draft ? app.querySelector<HTMLInputElement>(".ring-panel input.command") : null; // Not the field of a newer editor.
+        if (input) {
+          input.value = ring.command;
+          document.getElementById(`${input.id}-hint`)!.textContent = t("ring.command.hint", { command: ring.command });
+        }
+      }
+      ownCommand.add(draft);
       await reload();
       if (editing !== draft) return redrawHome(); // The user left this editor during the save.
-      if (sent() !== before) {
-        // The user changed the draft during the save: the editor stays open with the changes. The next save updates this ring.
-        // The saved ring keeps its command, because scripts use it: a name change does not change it now.
-        draft.id = ring.id;
-        if (!ownCommand.has(draft) && draft.command !== ring.command) {
-          // No new drawing: the user can be in the middle of typing, and the focus must stay.
-          draft.command = ring.command;
-          const input = app.querySelector<HTMLInputElement>(".ring-panel input.command");
-          if (input) {
-            input.value = ring.command;
-            document.getElementById(`${input.id}-hint`)!.textContent = t("ring.command.hint", { command: ring.command });
-          }
-        }
-        ownCommand.add(draft);
-        return void (notice.textContent = t("ring.saved", { name: ring.name }));
-      }
+      // The user changed the draft during the save: the editor stays open with the changes.
+      if (sent() !== before) return void (notice.textContent = t("ring.saved", { name: ring.name }));
       leave(from ? (rings.find((item) => item.id === ring.id) ?? undefined) : undefined);
       notice.textContent = t("ring.saved", { name: ring.name });
     } catch (error) {
@@ -623,7 +623,9 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     const request = files;
     if (!request.length) return;
     const result = await backend.inspect(request);
-    if (files === request) found = result; // If not, the selection changed during the inspection: its result is late.
+    // A new order of the same files keeps the result. Other files: the result is late.
+    const same = (list: string[]) => JSON.stringify([...list].sort());
+    if (same(files) === same(request)) found = result;
   }
 
   const label = t(from ? "ring.title_edit" : "ring.title_new");
