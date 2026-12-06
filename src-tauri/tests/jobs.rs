@@ -2036,6 +2036,16 @@ fn clean_removes_the_metadata_of_photos() {
     assert!(is_clean(&dir));
 }
 
+/// A JPEG 2000 file of 4 x 4 gray pixels that OpenJPEG 2.5.4 made (opj_compress -n 1). It has a comment.
+const JP2: &str = "0000000c6a5020200d0a870a00000014667479706a703220000000006a7032200000002d6a703268000000166968647200000004000000040001070700000000000f636f6c7201000000000011000000946a703263ff4fff510029000000000004000000040000000000000000000000040000000400000000000000000001070101ff52000c00000001000004040001ff5c00044040ff640025000143726561746564206279204f70656e4a5045472076657273696f6e20322e352e34ff90000a0000000000220001ff93df8088120bd59a96d699e8b31bf9d838f454bd9fffd9";
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
 /// A PDF with metadata in the document, the page, an image, a comment and the history of the file.
 fn tracked(folder: &Path, name: &str) -> String {
     let jpeg = fs::read(photo(folder, "inside.jpg", 1)).unwrap();
@@ -2051,18 +2061,20 @@ fn tracked(folder: &Path, name: &str) -> String {
             format!("<x:xmpmeta>{text}</x:xmpmeta>").as_bytes(),
         )
     };
+    // A real JPEG 2000 image (4 x 4 gray, made with OpenJPEG, which writes a comment), with metadata boxes.
+    let real = hex(JP2);
     let jpx = [
-        &b"\0\0\0\x0CjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 "[..],
+        &real[..77],
         b"\0\0\0\x18xml <x>SecretJpx</x>",
         b"\0\0\0\x1CuuidSecretUuid0123456789",
-        b"\0\0\0\x21jp2c\xFF\x4F\xFF\x51\0\x02\xFF\x64\0\x0D\0\x01SecretCom\xFF\x90\xFF\xD9",
+        &real[77..],
     ]
     .concat();
-    let objects: [(i32, Vec<u8>); 21] = [
+    let objects: [(i32, Vec<u8>); 22] = [
         (1, b"<</Type/Catalog/Pages 2 0 R/Metadata 6 0 R/PieceInfo<</Secret<</Private(SecretPiece)/LastModified(D:20190101)>>>>/AcroForm<</Fields[12 0 R]>>/Names<</EmbeddedFiles<</Names[(a.txt) 16 0 R]>>>>>>".to_vec()),
         (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
         (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources 19 0 R/Metadata 7 0 R/Thumb 9 0 R/LastModified(D:20190101SecretPage)/PieceInfo<</A<</Private(SecretPagePiece)>>>>/Annots[10 0 R 12 0 R 18 0 R]>>".to_vec()),
-        (4, stream("", b"q 64 0 0 64 0 100 cm /Im Do Q q 32 0 0 32 64 100 cm /Im2 Do Q q 32 0 0 32 96 100 cm /Im3 Do Q q 20 0 0 20 150 150 cm /Thumb Do Q BT /F 12 Tf 5 50 Td (visible) Tj ET BT /Metadata 12 Tf 5 20 Td (more) Tj ET q 10 0 0 10 170 20 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x20\xE0 EI Q")),
+        (4, stream("", b"q 64 0 0 64 0 100 cm /Im Do Q q 32 0 0 32 64 100 cm /Im2 Do Q q 32 0 0 32 96 100 cm /Im3 Do Q q 20 0 0 20 150 150 cm /Thumb Do Q q 20 0 0 20 120 150 cm /Im4 Do Q /Sp cs 0.5 scn 150 20 10 10 re f BT /F 12 Tf 5 50 Td (visible) Tj ET BT /Metadata 12 Tf 5 20 Td (more) Tj ET q 10 0 0 10 170 20 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x20\xE0 EI Q")),
         (5, b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_vec()),
         (6, xmp("SecretDocXmp 2019:01:01")),
         (7, xmp("SecretPageXmp")),
@@ -2073,10 +2085,12 @@ fn tracked(folder: &Path, name: &str) -> String {
         (12, b"<</Type/Annot/Subtype/Widget/FT/Tx/T(field)/V(value)/Rect[0 0 50 20]/P 3 0 R>>".to_vec()),
         (13, stream("/Type/XObject/Subtype/Image/Width 64/Height 64/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter[/DCTDecode]", &jpeg)),
         (14, stream("/Type/XObject/Subtype/Image/Width 64/Height 64/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter[/FlateDecode/DCTDecode]", &zlib(&jpeg))),
-        (15, stream("/Type/XObject/Subtype/Image/Width 1/Height 1/Filter/JPXDecode", &jpx)),
+        (15, stream("/Type/XObject/Subtype/Image/Width 4/Height 4/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/JPXDecode", &jpx)),
         (16, b"<</Type/Filespec/F(a.txt)/UF(a.txt)/Desc(the list)/EF<</F 17 0 R>>>>".to_vec()),
         (17, stream("/Type/EmbeddedFile/Params<</Size 4/CreationDate(D:20190101SecretFileDate)/ModDate(D:20190101SecretFileDate)>>", b"data")),
-        (19, b"<</Font 21 0 R/XObject 22 0 R>>".to_vec()),
+        (19, b"<</Font 21 0 R/XObject 22 0 R/ColorSpace<</Sp[/Separation/Spot/DeviceGray 23 0 R]>>>>".to_vec()),
+        // The tint transform of a color space: data, not content. Its bytes stay, also "BI".
+        (23, stream("/FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 8", b"BI x")),
         (21, b"<</F 5 0 R/Metadata 5 0 R>>".to_vec()),
         (22, b"<</Im 8 0 R/Im2 13 0 R/Im3 14 0 R/Im4 15 0 R/Thumb 13 0 R>>".to_vec()),
         (18, b"<</Type/Annot/Subtype/Popup/Rect[120 120 180 180]/T(SecretPopupAuthor)/Parent 10 0 R>>".to_vec()),
@@ -2132,43 +2146,6 @@ fn a_jpeg_that_clean_cannot_read_stops_the_job() {
     );
     let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
     assert!(log.contains("image metadata"), "{log}");
-    // A JPEG inline image in a content stream also stops the job.
-    let jpeg = fs::read(photo(&dir, "inline.jpg", 1)).unwrap();
-    let mut content = b"q 9 0 0 9 0 0 cm BI /W 64 /H 64 /CS /RGB /BPC 8 /F /DCT ID ".to_vec();
-    content.extend(&jpeg);
-    content.extend(b" EI Q");
-    let text = fs::read_to_string(pdf(&dir, "inline.pdf", &["uno"])).unwrap();
-    let text = text.replace("/Contents 11 0 R", "/Contents[11 0 R 98 0 R]");
-    let (head, tail) = text.split_at(text.find("trailer").unwrap());
-    let mut data = head.as_bytes().to_vec();
-    data.extend(format!("98 0 obj <</Length {}>> stream\n", content.len()).bytes());
-    data.extend(&content);
-    data.extend(b"\nendstream endobj\n");
-    data.extend(tail.bytes());
-    let input = write(&dir, "inline.pdf", data);
-    assert_eq!(
-        run(&dir, "clean", &[&input], &[]),
-        Err(ErrorCode::UnsupportedFile)
-    );
-    // An inline image whose end is not certain (LZW): the file is not supported, it is not damaged.
-    let text = fs::read_to_string(pdf(&dir, "lzw.pdf", &["uno"])).unwrap();
-    let content = "BI /W 2 /H 1 /CS /G /BPC 8 /F /LZW ID \u{80}\u{0b} EI";
-    let text = text
-        .replace("/Contents 11 0 R", "/Contents[11 0 R 97 0 R]")
-        .replace(
-            "trailer",
-            &format!(
-                "97 0 obj <</Length {}>> stream\n{content}\nendstream endobj\ntrailer",
-                content.len()
-            ),
-        );
-    let input = write(&dir, "lzw.pdf", text);
-    assert_eq!(
-        run(&dir, "clean", &[&input], &[]),
-        Err(ErrorCode::UnsupportedFile)
-    );
-    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
-    assert!(log.contains("inline image boundary"), "{log}");
     // A very large photo.
     let large = dir.join("large.jpg");
     fs::write(&large, b"\xFF\xD8\xFF\xE0").unwrap();
@@ -2187,6 +2164,457 @@ fn a_jpeg_that_clean_cannot_read_stops_the_job() {
     assert!(is_clean(&dir));
 }
 
+/// A page that draws an inline image in its content, in a form, in a Type 3 letter and in two appearances.
+fn inline_pdf(folder: &Path, name: &str, image: &[u8], page_keys: &str) -> String {
+    let stream = |dict: &str, data: &[u8]| {
+        let mut part = format!("<<{dict}/Length {}>> stream\n", data.len()).into_bytes();
+        part.extend(data);
+        part.extend(b"\nendstream");
+        part
+    };
+    let draw = |x: u32| [format!("q 40 0 0 40 {x} 10 cm ").as_bytes(), image, b" Q"].concat();
+    let page = [
+        &draw(10)[..],
+        b" q /Fm Do Q BT /T3 1 Tf 100 10 Td (a) Tj ET",
+    ]
+    .concat();
+    let letter = [&b"1000 0 d0 q 1000 0 0 1000 0 0 cm "[..], image, b" Q"].concat();
+    let objects: Vec<(i32, Vec<u8>)> = vec![
+        // A field that no page shows, and a hidden page (template): they are not drawn, but they have content.
+        (1, b"<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[8 0 R 11 0 R]>>/Names<</Templates<</Names[(t) 12 0 R]>>>>>>".to_vec()),
+        (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
+        (11, b"<</Type/Annot/Subtype/Widget/FT/Tx/T(hidden)/Rect[0 0 40 40]/AP<</N 13 0 R>>>>".to_vec()),
+        (12, b"<</Type/Template/MediaBox[0 0 200 200]/Contents 14 0 R>>".to_vec()),
+        (13, stream("/BBox[0 0 40 40]", image)),
+        (14, stream("", &draw(10))),
+        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Annots[7 0 R 8 0 R]/Resources<</XObject<</Fm 5 0 R>>/Font<</T3<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[0.04 0 0 0.04 0 0]/CharProcs<</a 6 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>/FirstChar 97/LastChar 97/Widths[1000]/Resources<<>>>>>>>>>>".to_vec()),
+        (4, stream(page_keys, &page)),
+        (5, stream("/Type/XObject/Subtype/Form/BBox[0 0 200 200]", &draw(55))),
+        (6, stream("", &letter)),
+        (7, b"<</Type/Annot/Subtype/Square/Rect[150 10 190 50]/AP<</N 9 0 R>>>>".to_vec()),
+        (8, b"<</Type/Annot/Subtype/Widget/FT/Btn/T(box)/Rect[150 60 190 100]/AS/On/AP<</N<</On 10 0 R/Off 10 0 R>>>>>>".to_vec()),
+        (9, stream("/BBox[0 0 40 40]", &[&b"q 40 0 0 40 0 0 cm "[..], image, b" Q"].concat())),
+        (10, stream("/Type/XObject/Subtype/Form/BBox[0 0 40 40]", &[&b"q 40 0 0 40 0 0 cm "[..], image, b" Q"].concat())),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (number, object) in objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    write(folder, name, pdf)
+}
+
+/// MuPDF reads each content stream and writes it again. Each inline image gets new data from its pixels,
+/// so no EXIF, XMP or other data of the original stays, in all the places of a page.
+#[test]
+fn clean_writes_inline_images_again() {
+    let dir = folder("clean inline");
+    let jpeg = fs::read(photo(&dir, "inline.jpg", 1)).unwrap();
+    let image = |dictionary: &str| {
+        [
+            format!("BI /W 64 /H 64 /CS /RGB /BPC 8 {dictionary} ID ").as_bytes(),
+            &jpeg,
+            b" EI",
+        ]
+        .concat()
+    };
+    let gray = b"BI /W 8 /H 1 /CS /G /BPC 8 ID \x00\x20\x45\x49\x20\x28\x01\x02 EI ";
+    let cases = [
+        ("jpeg", image("/F /DCT"), ""),
+        ("tricky", [&gray[..], &image("/F /DCT")].concat(), ""),
+        ("keys", image("/Filter /FlateDecode /F /DCT"), ""),
+        ("length", image("/F /DCT /L 3"), ""),
+        // A stream dictionary with /N or /Length1 is still content.
+        ("skip", image("/F /DCT"), "/N 3/Length1 9"),
+        (
+            "no filter",
+            b"BI /W 2 /H 1 /CS /G /BPC 8 ID \x20\xE0 EI".to_vec(),
+            "",
+        ),
+    ];
+    for (name, image, keys) in cases {
+        let input = inline_pdf(&dir, &format!("{name}.pdf"), &image, keys);
+        let result = run(&dir, "clean", &[&input], &[]);
+        // A /L that cuts the data: MuPDF reads the data of DCT to its end, and gives the image new data.
+        let files = result.unwrap();
+        let found = content(&files[0]);
+        assert_eq!(has_secrets(found.as_bytes()), None, "{name}: {found}");
+        assert!(!found.contains("/DCT") && !found.contains("JFIF"), "{name}");
+        // The hidden page (template) and the appearance of the field that no page shows stay.
+        assert!(found.contains("/Templates"), "{name}");
+        assert_eq!(
+            found.matches("/AP").count(),
+            content(&input).matches("/AP").count(),
+            "{name}"
+        );
+        assert_eq!(picture(&files[0], 0), picture(&input, 0), "{name}");
+    }
+    assert!(is_clean(&dir));
+}
+
+/// A page with a simple content, and extra objects. `extra` adds keys to the catalog, the page and its resources.
+fn small_pdf(folder: &Path, name: &str, keys: [&str; 3], objects: &[(i32, Vec<u8>)]) -> String {
+    let [catalog, page, resources] = keys;
+    let mut pdf = format!(
+        "%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R{catalog}>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R{page}/Resources<<{resources}>>>> endobj\n4 0 obj <</Length 10>> stream\n0 0 9 9 re\nendstream endobj\n"
+    )
+    .into_bytes();
+    for (number, object) in objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    write(folder, name, pdf)
+}
+
+fn form_stream(content: &[u8]) -> Vec<u8> {
+    let mut part = format!(
+        "<</Type/XObject/Subtype/Form/BBox[0 0 40 40]/Length {}>> stream\n",
+        content.len()
+    )
+    .into_bytes();
+    part.extend(content);
+    part.extend(b"\nendstream");
+    part
+}
+
+/// Content that no page draws still goes into the file. MuPDF writes it again too, so no EXIF stays.
+/// Bytes after syntax errors, which MuPDF does not read, do not stay either.
+#[test]
+fn clean_finds_inline_images_that_no_page_draws() {
+    let dir = folder("clean unreached");
+    let jpeg = fs::read(photo(&dir, "inline.jpg", 1)).unwrap();
+    let image = [
+        &b"q 40 0 0 40 0 0 cm BI /W 64 /H 64 /CS /RGB /BPC 8 /F /DCT ID "[..],
+        &jpeg,
+        b" EI Q",
+    ]
+    .concat();
+    let glyphs = "/Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]/CharProcs<</a 10 0 R/b 11 0 R>>/Encoding<</Differences[97/a/b]>>/FirstChar 97/LastChar 98/Widths[1 1]";
+    type Case<'a> = (&'a str, [&'a str; 3], Vec<(i32, Vec<u8>)>);
+    let errors = [&b"q "[..], &b"1 ) foo ] bar\n".repeat(200), &image].concat();
+    let cases: [Case; 14] = [
+        // The icon of a button.
+        ("icon", ["", "/Annots[12 0 R]", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Widget/FT/Btn/Ff 65536/T(b)/Rect[0 0 40 40]/MK<</I 10 0 R>>>>".to_vec()),
+            (10, form_stream(&image)),
+        ]),
+        // A letter of a Type 3 font that no text uses.
+        ("glyph", ["", "/Contents[4 0 R 13 0 R]", &format!("/Font<</T3<<{glyphs}>>>>")], vec![
+            (13, b"<</Length 32>> stream\nBT /T3 9 Tf 0 0 Td (a) Tj ET   \nendstream".to_vec()),
+            (10, form_stream(b"1 0 d0")),
+            (11, form_stream(&image)),
+        ]),
+        // A soft mask in a graphics state that no content uses.
+        ("mask", ["", "", "/ExtGState<</G0<</SMask<</S/Luminosity/G 10 0 R>>>>>>"], vec![(10, form_stream(&image))]),
+        // A stream that an unknown key of the catalog references.
+        ("unknown", ["/Extra 10 0 R", "", ""], vec![(10, form_stream(&image))]),
+        // The content of a page outside the page tree: an action opens it.
+        ("orphan", ["/OpenAction[21 0 R/Fit]", "", ""], vec![
+            (21, b"<</Type/Page/MediaBox[0 0 50 50]/Resources<<>>/Contents 10 0 R>>".to_vec()),
+            (10, form_stream(&image)),
+        ]),
+        // Links: MuPDF does not load them, but their appearances are content. One is direct.
+        ("links", ["", "/Annots[12 0 R <</Type/Annot/Subtype/Link/Rect[50 0 90 40]/AP<</N 11 0 R>>>>]", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Link/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec()),
+            (10, form_stream(&image)),
+            (11, form_stream(&image)),
+        ]),
+        // Forms in the resources of the form fields with names of data keys: the name is not a role.
+        ("names", ["/AcroForm<</Fields[]/DR<</XObject<</Image 10 0 R/D 11 0 R>>>>>>", "", ""], vec![
+            (10, form_stream(&image)),
+            (11, form_stream(&image)),
+        ]),
+        // /Annots as one dictionary, not an array: MuPDF does not load it.
+        ("annots", ["", "/Annots 12 0 R", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec()),
+            (10, form_stream(&image)),
+        ]),
+        // An indirect dictionary of resources: its names are not roles either.
+        ("indirect names", ["/AcroForm<</Fields[]/DR<</XObject 9 0 R>>>>", "", ""], vec![
+            (9, b"<</D 10 0 R>>".to_vec()),
+            (10, form_stream(&image)),
+        ]),
+        // An indirect /AP of a link, with /D: an appearance, not data.
+        ("indirect appearance", ["", "/Annots[12 0 R]", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Link/Rect[0 0 40 40]/AP 9 0 R>>".to_vec()),
+            (9, b"<</N 10 0 R/D 10 0 R>>".to_vec()),
+            (10, form_stream(&image)),
+        ]),
+        // Raw data with bytes after it, also with an ASCIIHex filter: MuPDF writes only the pixels.
+        ("trailing", ["", "/Annots[12 0 R]", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec()),
+            (10, form_stream(b"q 40 0 0 40 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x20\xE0SecretTrailing EI Q q 40 0 0 40 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID 20E0>SecretTrailing EI Q")),
+        ]),
+        // Color spaces that the writer cannot name: the pixels go to RGB.
+        ("calibrated", ["", "/Annots[12 0 R]", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec()),
+            (10, form_stream(b"q 40 0 0 20 0 0 cm BI /W 2 /H 2 /CS [/CalRGB<</WhitePoint[0.9505 1 1.089]>>] /BPC 8 ID \xFF\x00\x00\x00\x80\xFF\x00\xFF\x00\xFF\xFF\x00 EI Q q 40 0 0 20 0 20 cm BI /W 2 /H 2 /CS [/Lab<</WhitePoint[0.9505 1 1.089]/Range[-100 100 -100 100]>>] /BPC 8 ID \x80\x80\x80\x40\xC0\x40\xC0\x20\x20\x20\x60\xE0 EI Q")),
+        ]),
+        ("resources", ["/AcroForm<</Fields[]/DR<</XObject<</Fm 10 0 R>>>>>>", "", ""], vec![(10, form_stream(&image))]),
+        // Many syntax errors before the image: MuPDF stops to read the stream, other readers can go on.
+        ("errors", ["", "/Annots[12 0 R]", ""], vec![
+            (12, b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec()),
+            (10, form_stream(&errors)),
+        ]),
+    ];
+    for (name, keys, objects) in cases {
+        let input = small_pdf(&dir, &format!("{name}.pdf"), keys, &objects);
+        assert!(name == "calibrated" || has_secrets(&fs::read(&input).unwrap()).is_some());
+        let files = run(&dir, "clean", &[&input], &[]).unwrap();
+        let found = content(&files[0]);
+        assert_eq!(has_secrets(found.as_bytes()), None, "{name}: {found}");
+        assert!(
+            !found.contains("SecretTrailing") && !found.contains("/CS//"),
+            "{name}"
+        );
+        // The second pass adds no /Annots to a page without comments.
+        assert_eq!(
+            found.contains("/Annots"),
+            content(&input).contains("/Annots"),
+            "{name}"
+        );
+        // Appearances stay, and the page looks the same.
+        assert_eq!(
+            found.matches("/AP").count(),
+            content(&input).matches("/AP").count(),
+            "{name}"
+        );
+        assert_eq!(picture(&files[0], 0), picture(&input, 0), "{name}");
+    }
+    // A very large inline image (20000 x 20000): over the limit of one image.
+    let large = [
+        &b"q BI /W 20000 /H 20000 /CS /RGB /BPC 8 /F /DCT ID "[..],
+        &jpeg,
+        b" EI Q",
+    ]
+    .concat();
+    let input = small_pdf(
+        &dir,
+        "large.pdf",
+        ["", "/Annots[12 0 R]", ""],
+        &[
+            (
+                12,
+                b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec(),
+            ),
+            (10, form_stream(&large)),
+        ],
+    );
+    assert_eq!(
+        run(&dir, "clean", &[&input], &[]),
+        Err(ErrorCode::FileTooLarge)
+    );
+    // An indexed inline image gets its base color space.
+    let indexed =
+        b"q 40 0 0 40 0 0 cm BI /W 2 /H 1 /CS [/I /RGB 1 <FF000000FF00>] /BPC 8 ID \x00\x01 EI Q"
+            .to_vec();
+    let input = small_pdf(
+        &dir,
+        "indexed.pdf",
+        ["", "/Annots[12 0 R]", ""],
+        &[
+            (
+                12,
+                b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec(),
+            ),
+            (10, form_stream(&indexed)),
+        ],
+    );
+    let file = run(&dir, "clean", &[&input], &[]).unwrap().remove(0);
+    assert_eq!(picture(&file, 0), picture(&input, 0));
+    // The last check finds EXIF in a stream of data, here a font file: the job stops, and no file stays.
+    let font = small_pdf(
+        &dir,
+        "font.pdf",
+        ["/Extra<</FontFile2 10 0 R>>", "", ""],
+        &[(10, form_stream(&jpeg))],
+    );
+    assert_eq!(
+        run(&dir, "clean", &[&font], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines().last().unwrap().contains("metadata after clean"),
+        "{log}"
+    );
+    assert!(!dir.join("font-cleaned.pdf").exists());
+    // MuPDF names inline images "<inline>". An XObject with this name stops the job.
+    let named = small_pdf(
+        &dir,
+        "named.pdf",
+        ["", "", "/XObject<</#3Cinline#3E 10 0 R>>"],
+        &[(10, form_stream(b"0 0 1 1 re f"))],
+    );
+    assert_eq!(
+        run(&dir, "clean", &[&named], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    // A JPEG image mask cannot get new data: the job stops.
+    let mask = [
+        &b"q 40 0 0 40 0 0 cm BI /W 64 /H 64 /IM true /F /DCT ID "[..],
+        &jpeg,
+        b" EI Q",
+    ]
+    .concat();
+    let masked = small_pdf(
+        &dir,
+        "mask.pdf",
+        ["", "/Annots[12 0 R]", ""],
+        &[
+            (
+                12,
+                b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec(),
+            ),
+            (10, form_stream(&mask)),
+        ],
+    );
+    assert_eq!(
+        run(&dir, "clean", &[&masked], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines().last().unwrap().contains("JPEG image mask"),
+        "{log}"
+    );
+    // A file with restrictions keeps them.
+    let restricted = run(
+        &dir,
+        "restrict",
+        &[&input],
+        &[("print", "yes"), ("owner_password", "o")],
+    )
+    .unwrap()
+    .remove(0);
+    let file = run(&dir, "clean", &[&restricted], &[]).unwrap().remove(0);
+    let (before, mut after) = (
+        PdfDocument::open(&restricted).unwrap(),
+        PdfDocument::open(&file).unwrap(),
+    );
+    assert!(!after.needs_password().unwrap());
+    assert_eq!(after.permissions().bits(), before.permissions().bits());
+    assert!(after.authenticate("o").unwrap() && after.permissions().is_all());
+    assert!(is_clean(&dir));
+}
+
+fn data_stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut part = format!("<<{dict}/Length {}>> stream\n", data.len()).into_bytes();
+    part.extend(data);
+    part.extend(b"\nendstream");
+    part
+}
+
+/// Streams of data keep their exact bytes: MuPDF must not write them again as content.
+#[test]
+fn clean_keeps_the_streams_of_data() {
+    let dir = folder("clean data");
+    let gray = zlib(&[0x40, 0xC0, 0xC0, 0x40]);
+    let objects: Vec<(i32, Vec<u8>)> = vec![
+        (1, b"<</Type/Catalog/Pages 2 0 R/OutputIntents[<</Type/OutputIntent/S/GTS_PDFA1/OutputConditionIdentifier(x)/DestOutputProfile 31 0 R>>]/DSS<</Certs[34 0 R]>>>>".to_vec()),
+        (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
+        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</XObject<</Im 30 0 R>>/Font<</F 35 0 R>>/ColorSpace<</C 33 0 R>>/ExtGState<</G<</HT 36 0 R>>>>>>>>".to_vec()),
+        (4, data_stream("", b"q /G gs 40 0 0 40 10 10 cm /Im Do Q /C cs 0.2 0.4 0.6 sc 60 10 20 20 re f BT /F 12 Tf 10 100 Td (text) Tj ET")),
+        (30, data_stream("/Type/XObject/Subtype/Image/Width 2/Height 2/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/FlateDecode/DecodeParms<</JBIG2Globals 32 0 R>>", &gray)),
+        (31, data_stream("/N 3", b"OUTPUT-PROFILE BI x")),
+        (32, data_stream("", b"JBIG2-GLOBALS BI x")),
+        (33, b"[/ICCBased 37 0 R]".to_vec()),
+        (34, data_stream("", b"CERTIFICATE BI x")),
+        (35, b"<</Type/Font/Subtype/TrueType/BaseFont/X/FirstChar 32/LastChar 126/Widths[]/FontDescriptor<</Type/FontDescriptor/FontName/X/Flags 32/FontBBox[0 0 1000 1000]/ItalicAngle 0/Ascent 800/Descent -200/CapHeight 700/StemV 80/FontFile2 38 0 R>>>>".to_vec()),
+        (36, data_stream("/Type/Halftone/HalftoneType 6/Width 2/Height 2", b"HT BI")),
+        (37, data_stream("/N 3/Alternate/DeviceRGB", b"ICC-PROFILE BI x")),
+        (38, data_stream("/Length1 16", b"TRUETYPE BI x ID")),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (number, object) in &objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    let input = write(&dir, "data.pdf", pdf);
+    let file = run(&dir, "clean", &[&input], &[]).unwrap().remove(0);
+    let found = content(&file);
+    for marker in [
+        "OUTPUT-PROFILE BI x",
+        "JBIG2-GLOBALS BI x",
+        "CERTIFICATE BI x",
+        "HT BI",
+        "ICC-PROFILE BI x",
+        "TRUETYPE BI x ID",
+    ] {
+        assert!(found.contains(marker), "{marker}");
+    }
+    assert_eq!(picture(&file, 0), picture(&input, 0));
+}
+
+/// The letters of a Type 3 font use the resources of the font. A letter that draws an image keeps it,
+/// also in a font that no page uses (here in the resources of the form fields).
+#[test]
+fn type3_letters_keep_their_resources() {
+    let dir = folder("clean type3");
+    let pixels = zlib(&[0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0]);
+    let font = |letters: i32| {
+        format!(
+            "<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[0.001 0 0 0.001 0 0]/CharProcs<</a {letters} 0 R>>/Encoding<</Differences[97/a]>>/FirstChar 97/LastChar 97/Widths[1000]/Resources<</XObject<</Im0 6 0 R>>>>>>"
+        )
+    };
+    let objects: Vec<(i32, Vec<u8>)> = vec![
+        (
+            1,
+            format!(
+                "<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[]/DR<</Font<</U {}>>>>>>>>",
+                font(8)
+            )
+            .into_bytes(),
+        ),
+        (
+            2,
+            b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec(),
+        ),
+        (
+            3,
+            format!(
+                "<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</T3 {}>>>>>>",
+                font(7)
+            )
+            .into_bytes(),
+        ),
+        (4, data_stream("", b"BT /T3 40 Tf 10 10 Td (a) Tj ET")),
+        (
+            6,
+            data_stream(
+                "/Type/XObject/Subtype/Image/Width 2/Height 2/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode",
+                &pixels,
+            ),
+        ),
+        (
+            7,
+            data_stream("", b"1000 0 d0 q 1000 0 0 1000 0 0 cm /Im0 Do Q"),
+        ),
+        (
+            8,
+            data_stream("", b"1000 0 d0 q 1000 0 0 1000 0 0 cm /Im0 Do Q"),
+        ),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (number, object) in &objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    let input = write(&dir, "type3.pdf", pdf);
+    let file = run(&dir, "clean", &[&input], &[]).unwrap().remove(0);
+    assert_eq!(picture(&file, 0), picture(&input, 0));
+    let found = content(&file);
+    assert_eq!(found.matches("/Im0 Do").count(), 2, "{found}");
+}
+
 #[test]
 fn clean_removes_the_metadata_of_a_pdf() {
     let dir = folder("clean pdf");
@@ -2203,20 +2631,38 @@ fn clean_removes_the_metadata_of_a_pdf() {
     assert!(found.contains("a note") && found.contains("(field)"));
     // The attachment and its description stay. The JPEG 2000 image keeps its pixels.
     assert!(found.contains("the list") && found.contains("data"));
+    // The page draws the JPEG 2000 image (Im4): it stays, and its pixels are the same (picture above).
+    assert!(found.contains("/Im4 Do"), "{found}");
     let pdf = PdfDocument::open(&file).unwrap();
-    let page = pdf.find_page(0).unwrap();
-    let images = page.get_dict("Resources").unwrap().unwrap();
-    let jpx = images.get_dict("XObject").unwrap().unwrap();
-    let jpx = jpx
-        .get_dict("Im4")
-        .unwrap()
+    let objects: Vec<_> = (1..pdf.count_objects().unwrap() as i32)
+        .map(|number| pdf.new_indirect(number, 0).unwrap())
+        .collect();
+    let function = objects
+        .iter()
+        .find(|object| object.get_dict("FunctionType").unwrap().is_some());
+    assert_eq!(function.unwrap().read_stream().unwrap(), b"BI x");
+    let jpx = objects
+        .iter()
+        .find(|object| {
+            object.is_stream().unwrap()
+                && object
+                    .get_dict("Filter")
+                    .unwrap()
+                    .is_some_and(|filter| filter.as_name().unwrap() == b"JPXDecode")
+        })
         .unwrap()
         .read_raw_stream()
         .unwrap();
-    assert!(
-        jpx.starts_with(b"\0\0\0\x0CjP  ")
-            && jpx.ends_with(b"\0\0\0\x12jp2c\xFF\x4F\xFF\x51\0\x02\xFF\x90\xFF\xD9")
-    );
+    // The boxes of metadata and the comment of the codestream go. The other bytes stay as they are.
+    let real = hex(JP2);
+    let mut codestream = real[85..].to_vec();
+    let comment = codestream
+        .windows(2)
+        .position(|pair| pair == b"\xFF\x64")
+        .unwrap();
+    codestream.drain(comment..comment + 39);
+    let size = u32::try_from(codestream.len() + 8).unwrap().to_be_bytes();
+    assert_eq!(jpx, [&real[..77], &size, b"jp2c", &codestream].concat());
     assert_eq!(has_secrets(&jpx), None);
 
     // A protected file keeps its password.
@@ -2716,6 +3162,469 @@ fn cancel_stops_a_chain() {
     assert_eq!(result, Err(ErrorCode::Cancelled));
     assert!(is_clean(&dir));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+/// A wrong offset in the cross-reference table makes MuPDF repair the file when it reads that object.
+/// The first pass works on a document that is already complete, so a repair cannot drop its work.
+#[test]
+fn clean_after_a_repair_keeps_no_metadata() {
+    let dir = folder("clean repair");
+    let jpeg = fs::read(photo(&dir, "inline.jpg", 1)).unwrap();
+    let image = [
+        &b"q 40 0 0 40 0 0 cm BI /W 64 /H 64 /CS /RGB /BPC 8 /F /DCT ID "[..],
+        &jpeg,
+        b" EI Q",
+    ]
+    .concat();
+    let objects: Vec<Vec<u8>> = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 100 100]>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Contents 5 0 R>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/Contents 6 0 R>>".to_vec(),
+        data_stream("", &image),
+        data_stream("", b"0 0 10 10 re f"),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj ", index + 1).bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    // Only page 2 uses object 6. Its offset is wrong.
+    offsets[5] += 3;
+    let start = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    pdf.extend(
+        format!(
+            "trailer <</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    let input = write(&dir, "repair.pdf", pdf);
+    let files = run(&dir, "clean", &[&input], &[]).unwrap();
+    assert_eq!(has_secrets(content(&files[0]).as_bytes()), None);
+    assert_eq!(texts(&files[0]).len(), 2);
+}
+
+/// A page of the page tree without /Type: its contents keep their resources, so it looks the same.
+#[test]
+fn a_page_without_type_keeps_its_look() {
+    let dir = folder("clean untyped");
+    let gray = zlib(&[0x40, 0xC0, 0xC0, 0x40]);
+    let objects: Vec<(i32, Vec<u8>)> = vec![
+        (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+        (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>".to_vec()),
+        (3, b"<</Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>/XObject<</Im 5 0 R>>>>>>".to_vec()),
+        (4, data_stream("", b"q 40 0 0 40 10 10 cm /Im Do Q BT /F 20 Tf 10 100 Td (text) Tj ET")),
+        (5, data_stream("/Type/XObject/Subtype/Image/Width 2/Height 2/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/FlateDecode", &gray)),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (number, object) in &objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    let input = write(&dir, "untyped.pdf", pdf);
+    let file = run(&dir, "clean", &[&input], &[]).unwrap().remove(0);
+    assert_eq!(texts(&file), ["text"]);
+    assert_eq!(picture(&file, 0), picture(&input, 0));
+}
+
+/// The last check decodes a valid large stream, and stops one over the limit. The test makes the limits
+/// small: 8 MB for each stream, and 1 MB in place of the 100 MB of a compression bomb.
+#[cfg(unix)]
+#[test]
+fn the_last_check_has_a_size_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("check size");
+    let worker = write(
+        &dir,
+        "worker",
+        format!(
+            "#!/bin/sh\nRINGUS_DECODED_LIMIT=8388608 RINGUS_BOMB_SIZE=1048576 exec '{APP}' \"$@\"\n"
+        ),
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut jobs = Jobs::new(worker.into());
+    jobs.log_dir = dir.join("logs");
+    jobs.config_dir = dir.join("config");
+    // Data that Flate does not make smaller, in a stream of data (a font file).
+    let noise = |size: usize| {
+        let mut value = 7_u32;
+        (0..size)
+            .map(|_| {
+                value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (value >> 24) as u8
+            })
+            .collect::<Vec<_>>()
+    };
+    let make = |name: &str, size: usize| {
+        let mut pdf = b"%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R/Extra<</FontFile2 5 0 R>>>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 50 50]>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R>> endobj\n".to_vec();
+        pdf.extend(b"4 0 obj ");
+        pdf.extend(data_stream("", b"0 0 9 9 re f"));
+        pdf.extend(b" endobj\n5 0 obj ");
+        pdf.extend(data_stream("", &noise(size)));
+        pdf.extend(b" endobj\ntrailer <</Root 1 0 R>>\n");
+        let plain = write(&dir, &format!("{name}-plain.pdf"), pdf);
+        let path = dir.join(name).to_str().unwrap().to_owned();
+        let mut options = mupdf::pdf::PdfWriteOptions::default();
+        options.set_compress(true);
+        PdfDocument::open(&plain)
+            .unwrap()
+            .save_with_options(&path, options)
+            .unwrap();
+        fs::remove_file(&plain).unwrap();
+        path
+    };
+    // 2 MB: more than the bomb size, but valid, so it passes. MuPDF reserves 3 times the compressed size
+    // for Flate (pdf_guess_filter_length), and that must stay below the limit.
+    let valid = make("valid.pdf", 2 << 20);
+    assert!(jobs.run(job("clean", &[&valid], &[]), |_| {}).is_ok());
+    // 16 MB: over the limit of one stream.
+    let large = make("large.pdf", 16 << 20);
+    assert_eq!(
+        jobs.run(job("clean", &[&large], &[]), |_| {}),
+        Err(ErrorCode::FileTooLarge)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines()
+            .last()
+            .unwrap()
+            .contains("metadata check (size)"),
+        "{log}"
+    );
+}
+
+/// An image with the short filter name /DCT is cleaned too: its JPEG comment goes.
+/// Tags (marked content with MCID) of content stay.
+#[test]
+fn short_filter_names_and_tags() {
+    let dir = folder("clean dct");
+    let plain = image(&dir, "small.png", 16);
+    let pixels = mupdf::Image::from_file(&plain)
+        .unwrap()
+        .to_pixmap()
+        .unwrap();
+    let path = dir.join("small.jpg").to_str().unwrap().to_owned();
+    pixels.save_as_jpeg(&path, 90).unwrap();
+    let jpeg = fs::read(&path).unwrap();
+    let mut commented = jpeg[..2].to_vec();
+    commented.extend(b"\xFF\xFE\x00\x0EPlainComment");
+    commented.extend(&jpeg[2..]);
+    let page = b"q 32 0 0 32 10 10 cm /Im Do Q /P <</MCID 0>> BDC BT /F 12 Tf 10 60 Td (tagged) Tj ET EMC /Span <</MCID 1>> BDC EMC";
+    let objects: Vec<(i32, Vec<u8>)> = vec![
+        (1, b"<</Type/Catalog/Pages 2 0 R/MarkInfo<</Marked true>>/StructTreeRoot 6 0 R>>".to_vec()),
+        (2, b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>".to_vec()),
+        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/StructParents 0/Resources<</XObject<</Im 5 0 R>>/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>>>".to_vec()),
+        (4, data_stream("", page)),
+        (5, data_stream("/Type/XObject/Subtype/Image/Width 16/Height 16/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCT", &commented)),
+        (6, b"<</Type/StructTreeRoot/K[<</S/P/Pg 3 0 R/K 0>> <</S/Span/Pg 3 0 R/K 1>>]>>".to_vec()),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    for (number, object) in &objects {
+        pdf.extend(format!("{number} 0 obj ").bytes());
+        pdf.extend(object);
+        pdf.extend(b" endobj\n");
+    }
+    pdf.extend(b"trailer <</Root 1 0 R>>\n");
+    let input = write(&dir, "dct.pdf", pdf);
+    let file = run(&dir, "clean", &[&input], &[]).unwrap().remove(0);
+    let found = content(&file);
+    assert!(!found.contains("PlainComment"), "{found}");
+    assert_eq!(picture(&file, 0), picture(&input, 0));
+    // A marked sequence with content keeps its tag and MCID. An empty one goes: the filter of MuPDF writes a
+    // tag only when content follows (known limit; the structure tree then points to a missing MCID).
+    assert!(
+        found.contains("/P<</MCID 0>>BDC") && found.contains("(tagged)"),
+        "{found}"
+    );
+    assert!(!found.contains("MCID 1"), "{found}");
+}
+
+/// Checks of the last step of clean, and of the resources of appearances.
+#[cfg(unix)]
+#[test]
+fn clean_checks_its_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("clean checks");
+    let save = |name: &str, objects: &[(i32, Vec<u8>)]| {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for (number, object) in objects {
+            pdf.extend(format!("{number} 0 obj ").bytes());
+            pdf.extend(object);
+            pdf.extend(b" endobj\n");
+        }
+        pdf.extend(b"trailer <</Root 1 0 R>>\n");
+        write(&dir, name, pdf)
+    };
+    let pages = b"<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>".to_vec();
+    // A JPEG image of a photo that the camera turned: in a PDF nothing of EXIF stays, and the page is the same.
+    let jpeg = fs::read(photo(&dir, "turned.jpg", 6)).unwrap();
+    let turned = save(
+        "turned.pdf",
+        &[
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, pages.clone()),
+            (
+                3,
+                b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</XObject<</Im 5 0 R>>>>>>"
+                    .to_vec(),
+            ),
+            (4, data_stream("", b"q 64 0 0 64 10 10 cm /Im Do Q")),
+            (
+                5,
+                data_stream(
+                    "/Type/XObject/Subtype/Image/Width 64/Height 64/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode",
+                    &jpeg,
+                ),
+            ),
+        ],
+    );
+    let file = run(&dir, "clean", &[&turned], &[]).unwrap().remove(0);
+    assert!(!content(&file).contains("Exif\0\0"));
+    assert_eq!(picture(&file, 0), picture(&turned, 0));
+    // A data stream that MuPDF cannot decode: the check is not complete, so the job stops.
+    let page = b"<</Type/Page/Parent 2 0 R/Contents 4 0 R>>".to_vec();
+    let damaged = save(
+        "damaged.pdf",
+        &[
+            (
+                1,
+                b"<</Type/Catalog/Pages 2 0 R/Extra<</FontFile2 5 0 R>>>>".to_vec(),
+            ),
+            (2, pages.clone()),
+            (3, page.clone()),
+            (4, data_stream("", b"0 0 9 9 re f")),
+            (
+                5,
+                data_stream(
+                    "/Filter/FlateDecode",
+                    b"\x78\x9c\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+                ),
+            ),
+        ],
+    );
+    assert_eq!(
+        run(&dir, "clean", &[&damaged], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines().last().unwrap().contains("metadata check"),
+        "{log}"
+    );
+    assert!(!dir.join("damaged-cleaned.pdf").exists());
+    // A compression bomb in a data stream: the check stops it quickly.
+    let plain = save(
+        "plain.pdf",
+        &[
+            (
+                1,
+                b"<</Type/Catalog/Pages 2 0 R/Extra<</FontFile2 5 0 R>>>>".to_vec(),
+            ),
+            (2, pages.clone()),
+            (3, page.clone()),
+            (4, data_stream("", b"0 0 9 9 re f")),
+            (5, data_stream("", &vec![0; 128 << 20])),
+        ],
+    );
+    let bomb = dir.join("bomb.pdf").to_str().unwrap().to_owned();
+    let mut options = mupdf::pdf::PdfWriteOptions::default();
+    options.set_compress(true);
+    PdfDocument::open(&plain)
+        .unwrap()
+        .save_with_options(&bomb, options)
+        .unwrap();
+    fs::remove_file(&plain).unwrap();
+    assert!(fs::metadata(&bomb).unwrap().len() < 2 << 20);
+    let start = Instant::now();
+    assert_eq!(
+        run(&dir, "clean", &[&bomb], &[]),
+        Err(ErrorCode::FileTooLarge)
+    );
+    assert!(start.elapsed() < Duration::from_secs(20));
+    // A field appearance without /Resources uses /DR of the form: its text stays.
+    let field = save("field.pdf", &[
+        (1, b"<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[6 0 R]/DR<</Font<</Helv<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>/XObject<</Logo 8 0 R>>>>>>>>".to_vec()),
+        (2, pages.clone()),
+        (3, b"<</Type/Page/Parent 2 0 R/Contents 4 0 R/Annots[6 0 R]>>".to_vec()),
+        (4, data_stream("", b"0 0 9 9 re f")),
+        (6, b"<</Type/Annot/Subtype/Widget/FT/Tx/T(name)/Rect[10 10 90 30]/AP<</N 7 0 R>>>>".to_vec()),
+        (7, data_stream("/Type/XObject/Subtype/Form/BBox[0 0 80 20]", b"BT /Helv 10 Tf 2 5 Td (FieldText) Tj ET q /Logo Do Q")),
+        (8, data_stream("/Type/XObject/Subtype/Form/BBox[0 0 10 10]", b"0 0 5 5 re f")),
+    ]);
+    let file = run(&dir, "clean", &[&field], &[]).unwrap().remove(0);
+    // Without resources the filter drops an operator that uses one, such as Do.
+    let found = content(&file);
+    assert!(
+        found.contains("FieldText") && found.contains("/Logo Do"),
+        "{found}"
+    );
+    // A page outside the page tree with two content parts: one filter cannot see both, so the job stops.
+    let parts = save(
+        "parts.pdf",
+        &[
+            (
+                1,
+                b"<</Type/Catalog/Pages 2 0 R/OpenAction[8 0 R/Fit]>>".to_vec(),
+            ),
+            (2, pages.clone()),
+            (3, page.clone()),
+            (4, data_stream("", b"0 0 9 9 re f")),
+            (
+                8,
+                b"<</Type/Page/MediaBox[0 0 50 50]/Resources<<>>/Contents[9 0 R 10 0 R]>>".to_vec(),
+            ),
+            (9, data_stream("", b"q 1 0 0 rg")),
+            (10, data_stream("", b"0 0 9 9 re f Q")),
+        ],
+    );
+    assert_eq!(
+        run(&dir, "clean", &[&parts], &[]),
+        Err(ErrorCode::UnsupportedFile)
+    );
+    // A very large inline image needs more memory than the limit (small here): the job stops quickly.
+    let worker = write(
+        &dir,
+        "worker",
+        format!("#!/bin/sh\nRINGUS_CONTENT_MEMORY=67108864 exec '{APP}' \"$@\"\n"),
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut jobs = Jobs::new(worker.into());
+    jobs.log_dir = dir.join("logs");
+    jobs.config_dir = dir.join("config");
+    let huge = save(
+        "huge.pdf",
+        &[
+            (1, b"<</Type/Catalog/Pages 2 0 R>>".to_vec()),
+            (2, pages.clone()),
+            (3, page.clone()),
+            (
+                4,
+                data_stream("", b"BI /W 10000 /H 10000 /CS /RGB /BPC 8 ID x EI"),
+            ),
+        ],
+    );
+    assert_eq!(
+        jobs.run(job("clean", &[&huge], &[]), |_| {}),
+        Err(ErrorCode::FileTooLarge)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines().last().unwrap().contains("memory limit"),
+        "{log}"
+    );
+    assert!(is_clean(&dir));
+}
+
+/// The decoded data of all the inline images of a job has a limit. The test makes the limit small.
+#[cfg(unix)]
+#[test]
+fn inline_images_have_a_total_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("inline total");
+    let jpeg = fs::read(photo(&dir, "inline.jpg", 1)).unwrap();
+    // 64 x 64 RGB pixels are 12288 bytes. The limit permits one image, not two.
+    let worker = write(
+        &dir,
+        "worker",
+        format!("#!/bin/sh\nRINGUS_INLINE_BUDGET=20000 exec '{APP}' \"$@\"\n"),
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut jobs = Jobs::new(worker.into());
+    jobs.log_dir = dir.join("logs");
+    jobs.config_dir = dir.join("config");
+    let image = [
+        &b"q 40 0 0 40 0 0 cm BI /W 64 /H 64 /CS /RGB /BPC 8 /F /DCT ID "[..],
+        &jpeg,
+        b" EI Q ",
+    ]
+    .concat();
+    let one = small_pdf(
+        &dir,
+        "one.pdf",
+        ["", "/Annots[12 0 R]", ""],
+        &[
+            (
+                12,
+                b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec(),
+            ),
+            (10, form_stream(&image)),
+        ],
+    );
+    assert!(jobs.run(job("clean", &[&one], &[]), |_| {}).is_ok());
+    let two = small_pdf(
+        &dir,
+        "two.pdf",
+        ["", "/Annots[12 0 R]", ""],
+        &[
+            (
+                12,
+                b"<</Type/Annot/Subtype/Square/Rect[0 0 40 40]/AP<</N 10 0 R>>>>".to_vec(),
+            ),
+            (10, form_stream(&[&image[..], &image].concat())),
+        ],
+    );
+    assert_eq!(
+        jobs.run(job("clean", &[&two], &[]), |_| {}),
+        Err(ErrorCode::FileTooLarge)
+    );
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    assert!(
+        log.lines().last().unwrap().contains("inline images total"),
+        "{log}"
+    );
+}
+
+/// A cancel that comes during a step stops the chain before the next worker starts.
+#[cfg(unix)]
+#[test]
+fn a_queued_cancel_starts_no_worker() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("chain cancel queue");
+    let input = pdf(&dir, "a.pdf", &["uno"]);
+    let (starts, ended) = (dir.join("starts"), dir.join("ended"));
+    let worker = write(
+        &dir,
+        "worker",
+        format!(
+            "#!/bin/sh\necho x >> '{}'\n'{APP}' \"$@\"\necho x >> '{}'\n",
+            starts.display(),
+            ended.display()
+        ),
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    for _ in 0..2 {
+        let _ = fs::remove_file(&starts);
+        let _ = fs::remove_file(&ended);
+        let mut jobs = Jobs::new(worker.clone().into());
+        jobs.log_dir = dir.join("logs");
+        jobs.config_dir = dir.join("config");
+        let job = chain("repair", &[&input], &[("compress", &[]), ("clean", &[])]);
+        // The cancel comes when the worker of the first step has ended, so after its result.
+        let first = Cell::new(true);
+        let result = jobs.run(job, |_| {
+            if first.replace(false) {
+                let start = Instant::now();
+                while !ended.exists() {
+                    assert!(start.elapsed() < Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                jobs.cancel("1");
+            }
+        });
+        assert_eq!(result, Err(ErrorCode::Cancelled));
+        assert_eq!(fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    }
+    assert!(is_clean(&dir));
 }
 
 fn ring(name: &str, steps: &[(&str, &[(&str, &str)])]) -> Ring {

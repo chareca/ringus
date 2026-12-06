@@ -5,6 +5,8 @@ use mupdf::{
     pdf::{PdfDocument, PdfObject},
 };
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{
     tools::{ErrorCode, Failure},
     worker::Result,
@@ -108,12 +110,13 @@ fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
         filter => filters.extend(filter),
     }
     let Some(last) = filters.pop() else {
-        return inline(object);
+        return Ok(());
     };
     let clean: fn(&[u8]) -> Option<Vec<u8>> = match last.as_name()?.as_slice() {
-        b"DCTDecode" => jpeg,
+        // MuPDF also reads /DCT on a stream (pdf-stream.c). JPXDecode has no short name.
+        b"DCTDecode" | b"DCT" => jpeg_in_pdf,
         b"JPXDecode" => jpx,
-        _ => return inline(object),
+        _ => return Ok(()),
     };
     let data = if filters.is_empty() {
         object.read_raw_stream()?
@@ -150,243 +153,6 @@ fn image(pdf: &PdfDocument, object: &mut PdfObject) -> Result<()> {
         clean(&data).ok_or_else(|| Failure::new(ErrorCode::DamagedFile, "image metadata"))?;
     object.write_raw_stream_buffer(&Buffer::from_copied_bytes(&clean)?)?;
     Ok(())
-}
-
-/// A content stream can contain an image (BI ... ID ... EI). A JPEG or JPEG 2000 inline image can contain
-/// metadata, and its removal must change the content stream. This is rare, so the job stops.
-fn inline(object: &PdfObject) -> Result<()> {
-    let (kind, subtype) = (name(object, "Type")?, name(object, "Subtype")?);
-    if matches!(kind.as_deref(), Some("EmbeddedFile" | "Metadata"))
-        || subtype.as_deref() == Some("Image")
-    {
-        return Ok(());
-    }
-    match inline_problem(&object.read_stream()?) {
-        Some(Problem::Jpeg) => Err(Failure::new(ErrorCode::UnsupportedFile, "image metadata")),
-        // repair does not help here, so this is not a damaged file.
-        Some(Problem::Boundary) => Err(Failure::new(
-            ErrorCode::UnsupportedFile,
-            "inline image boundary",
-        )),
-        None => Ok(()),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Problem {
-    /// A JPEG or JPEG 2000 inline image.
-    Jpeg,
-    /// An inline image whose end is not certain.
-    Boundary,
-}
-
-#[cfg(test)]
-fn jpeg_inline(content: &[u8]) -> bool {
-    inline_problem(content).is_some()
-}
-
-/// True if the content has a JPEG or JPEG 2000 inline image, or an inline image whose end is not certain.
-/// The data of an inline image is binary, so this code never guesses its end: after an uncertain image,
-/// a later image could be a JPEG.
-fn inline_problem(content: &[u8]) -> Option<Problem> {
-    let mut at = 0;
-    while let Some(token) = next_token(content, &mut at) {
-        if token != b"BI" {
-            continue;
-        }
-        let mut dictionary = Vec::new();
-        loop {
-            match next_token(content, &mut at) {
-                Some(b"ID") => break,
-                Some(token) => dictionary.push(token),
-                None => return Some(Problem::Boundary),
-            }
-        }
-        match image_end(&dictionary, content, at) {
-            Ok(end) => at = end,
-            Err(problem) => return Some(problem),
-        }
-    }
-    None
-}
-
-const SPACE: &[u8] = b"\0\t\n\x0c\r ";
-
-/// The next token of a content stream: a name, a number, an operator, "[", "]", "<<", ">>", "{", "}",
-/// "()" for a literal string and "<>" for a hex string. Comments do not give a token.
-fn next_token<'a>(content: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let delimiter = |byte: u8| b"()<>[]{}/%".contains(&byte);
-    let end = content.len();
-    loop {
-        let byte = *content.get(*at)?;
-        let start = *at;
-        *at += 1;
-        match byte {
-            _ if SPACE.contains(&byte) => {}
-            b'%' => {
-                let line = content[*at..]
-                    .iter()
-                    .position(|next| b"\r\n".contains(next));
-                *at = line.map_or(end, |line| *at + line);
-            }
-            b'(' => {
-                // Nested parentheses, and a backslash escapes the next byte.
-                let mut depth = 1;
-                while *at < end && depth > 0 {
-                    match content[*at] {
-                        b'\\' => *at += 1,
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        _ => {}
-                    }
-                    *at += 1;
-                }
-                return Some(b"()");
-            }
-            b'<' | b'>' if content.get(*at) == Some(&byte) => {
-                *at += 1;
-                return Some(&content[start..*at]);
-            }
-            b'<' => {
-                let close = content[*at..].iter().position(|next| *next == b'>');
-                *at = close.map_or(end, |close| *at + close + 1);
-                return Some(b"<>");
-            }
-            _ if byte == b'/' || !delimiter(byte) => {
-                while *at < end && !SPACE.contains(&content[*at]) && !delimiter(content[*at]) {
-                    *at += 1;
-                }
-                return Some(&content[start..*at]);
-            }
-            _ => return Some(&content[start..*at]),
-        }
-    }
-}
-
-/// The end of the data of an inline image, if it is certain. `at` is the place after "ID".
-/// None: a JPEG or JPEG 2000 image, or an end that only a decoder can find (for example Flate without /L).
-fn image_end(
-    dictionary: &[&[u8]],
-    content: &[u8],
-    at: usize,
-) -> std::result::Result<usize, Problem> {
-    let filters = filters(dictionary);
-    let jpeg = [&b"/DCT"[..], b"/DCTDecode", b"/JPX", b"/JPXDecode"];
-    if filters.iter().any(|filter| jpeg.contains(filter)) {
-        return Err(Problem::Jpeg);
-    }
-    data_end(dictionary, &filters, content, at).ok_or(Problem::Boundary)
-}
-
-fn filters<'a>(dictionary: &[&'a [u8]]) -> Vec<&'a [u8]> {
-    let key = dictionary
-        .iter()
-        .position(|token| matches!(*token, b"/F" | b"/Filter"));
-    let Some(key) = key else {
-        return Vec::new();
-    };
-    let value = &dictionary[key + 1..];
-    match value.first().copied() {
-        Some([b'[']) => value[1..]
-            .iter()
-            .take_while(|token| **token != b"]")
-            .copied()
-            .collect(),
-        Some(name) if name.starts_with(b"/") => vec![name],
-        _ => Vec::new(),
-    }
-}
-
-/// The end of the data, if it is certain.
-fn data_end(dictionary: &[&[u8]], filters: &[&[u8]], content: &[u8], at: usize) -> Option<usize> {
-    // The entries: a key, then one value, or a list or a dictionary.
-    let mut entries: Vec<(&[u8], Vec<&[u8]>)> = Vec::new();
-    let mut tokens = dictionary.iter();
-    while let Some(key) = tokens.next() {
-        let mut value = Vec::new();
-        let mut depth = 0_i32;
-        for token in tokens.by_ref() {
-            value.push(*token);
-            depth += match *token {
-                b"[" | b"<<" => 1,
-                b"]" | b">>" => -1,
-                _ => 0,
-            };
-            if depth <= 0 {
-                break;
-            }
-        }
-        entries.push((key, value));
-    }
-    let get = |keys: [&[u8]; 2]| {
-        let found = entries.iter().find(|(key, _)| keys.contains(key));
-        found.map_or(&[][..], |(_, value)| &value[..])
-    };
-    let number = |keys: [&[u8]; 2]| match get(keys) {
-        [value] => std::str::from_utf8(value).ok()?.parse::<usize>().ok(),
-        _ => None,
-    };
-    // One space follows "ID". Then the data starts.
-    let start = at + usize::from(SPACE.contains(content.get(at)?));
-    let end = if let Some(length) = number([b"/L", b"/Length"]) {
-        start.checked_add(length)?
-    } else {
-        match filters.first().copied() {
-            Some(b"/AHx" | b"/ASCIIHexDecode") => {
-                start + content[start..].iter().position(|byte| *byte == b'>')? + 1
-            }
-            Some(b"/A85" | b"/ASCII85Decode") => {
-                start + content[start..].windows(2).position(|pair| pair == b"~>")? + 2
-            }
-            Some(b"/Fl" | b"/FlateDecode") => start + zlib_length(&content[start..])?,
-            Some(_) => return None,
-            None => {
-                let mask = get([b"/IM", b"/ImageMask"]) == [b"true"];
-                let (bits, components) = if mask {
-                    (1, 1)
-                } else {
-                    let components = match get([b"/CS", b"/ColorSpace"]) {
-                        [b"/G" | b"/DeviceGray"] => 1,
-                        [b"/RGB" | b"/DeviceRGB"] => 3,
-                        [b"/CMYK" | b"/DeviceCMYK"] => 4,
-                        [b"[", b"/I" | b"/Indexed", ..] => 1,
-                        _ => return None,
-                    };
-                    (number([b"/BPC", b"/BitsPerComponent"])?, components)
-                };
-                let (width, height) = (number([b"/W", b"/Width"])?, number([b"/H", b"/Height"])?);
-                let row = width
-                    .checked_mul(bits)?
-                    .checked_mul(components)?
-                    .div_ceil(8);
-                start.checked_add(row.checked_mul(height)?)?
-            }
-        }
-    };
-    (end <= content.len()).then_some(end)
-}
-
-/// The length of a zlib stream: the decoder stops at its end. None: damaged data, or more than 256 MB of pixels.
-fn zlib_length(data: &[u8]) -> Option<usize> {
-    let mut decoder = flate2::Decompress::new(true);
-    let mut output = vec![0; 64 * 1024];
-    loop {
-        let (read, written) = (decoder.total_in(), decoder.total_out());
-        let status = decoder
-            .decompress(
-                &data[read as usize..],
-                &mut output,
-                flate2::FlushDecompress::None,
-            )
-            .ok()?;
-        match status {
-            flate2::Status::StreamEnd => return usize::try_from(decoder.total_in()).ok(),
-            _ if decoder.total_out() > 256 << 20 => return None,
-            // No progress: the data ends before the end of the stream.
-            _ if (decoder.total_in(), decoder.total_out()) == (read, written) => return None,
-            _ => {}
-        }
-    }
 }
 
 /// JPEG 2000 without the boxes of metadata (XML, UUID, UUID lists, labels and associations)
@@ -466,6 +232,590 @@ fn codestream(data: &[u8]) -> Option<Vec<u8>> {
     Some(clean)
 }
 
+/// The keys whose value is a stream of data, not content (ISO 32000-2): font programs and character maps,
+/// images, masks and JBIG2 globals, color profiles, functions, halftones and shadings, metadata and private
+/// data, scripts and form data, sounds and other media, 3D data, and the data of signatures (DSS, VRI).
+/// A stream under one of these keys keeps its bytes. Its role does not come from its own keys, which a person
+/// can write as they like.
+const DATA_KEYS: [&str; 55] = [
+    // Fonts.
+    "FontFile",
+    "FontFile2",
+    "FontFile3",
+    "ToUnicode",
+    "CIDToGIDMap",
+    "CIDSet",
+    "Encoding",
+    "UseCMap",
+    // Images and masks.
+    "SMask",
+    "Mask",
+    "JBIG2Globals",
+    "Image",
+    "Alternates",
+    // Color.
+    "DestOutputProfile",
+    "Lookup",
+    // Functions, halftones and shadings.
+    "Function",
+    "Functions",
+    "TR",
+    "TR2",
+    "BG",
+    "BG2",
+    "UCR",
+    "UCR2",
+    "HT",
+    "TransferFunction",
+    "SpotFunction",
+    "Shading",
+    // Metadata and private data.
+    "Metadata",
+    "Thumb",
+    "Private",
+    "Data",
+    "PieceInfo",
+    // Scripts, form data and text values.
+    "JS",
+    "XFA",
+    "V",
+    "DV",
+    "RV",
+    "PS",
+    // Media and 3D. D is content in /AP (see CONTENT_PARENTS). Elsewhere it is data, for example in a media clip.
+    "Sound",
+    "Poster",
+    "D",
+    "3DD",
+    "Stream",
+    "Asset",
+    // Signatures and their validation data.
+    "Certs",
+    "OCSPs",
+    "CRLs",
+    "Cert",
+    "OCSP",
+    "CRL",
+    "TS",
+    "Reference",
+    // The rich text of comments.
+    "RC",
+    // Embedded files.
+    "EmbeddedFile",
+    "AF",
+];
+/// The dictionaries whose values are data: embedded files, related files, the colorants of a halftone.
+const DATA_PARENTS: [&str; 3] = ["EF", "RF", "HT"];
+/// The places where a stream is content: contents of pages, icons of fields and groups of soft masks.
+const CONTENT_KEYS: [&str; 5] = ["I", "RI", "IX", "G", "Contents"];
+/// Appearances and their states ("AP state": a dictionary under /N, /R or /D of /AP), and Type 3 letters.
+const CONTENT_PARENTS: [&str; 4] = ["AP", "AP state", "MK", "CharProcs"];
+/// In these dictionaries of resources, the author selects the names. The stream itself gives the role.
+const RESOURCE_MAPS: [&str; 7] = [
+    "XObject",
+    "Pattern",
+    "Font",
+    "ExtGState",
+    "ColorSpace",
+    "Shading",
+    "Properties",
+];
+/// The limit of the different places of one object (see content_streams).
+const MAX_PLACES: usize = 256;
+/// The limit of direct nesting: arrays and dictionaries in one object, not references.
+/// A structure tree uses references, so a real file stays far below this limit.
+/// 256 levels use well below 1 MB of stack.
+const MAX_DEPTH: usize = 256;
+
+/// The streams that MuPDF writes again in the second pass: those that an object uses as content, or in a role
+/// that this code does not know, but that the first pass did not reach. A stream of an unknown role keeps
+/// only what MuPDF reads as content (usually nothing). A stream that nothing uses goes when the file is saved.
+pub struct Content {
+    /// Contents of pages first, then letters of Type 3 fonts, then the other streams. The filter of a page
+    /// also gives /Resources to the forms that the page uses, before their own turn.
+    pub streams: Vec<i32>,
+    /// Streams that use the resources of their owner, with these resources: contents of pages (also
+    /// inherited resources) and letters of Type 3 fonts.
+    pub letters: Vec<(i32, PdfObject)>,
+}
+
+/// All the streams of a content role. The second pass does not skip a stream that the first pass wrote:
+/// a model of the first pass in this code could be wrong (for example after a repair).
+pub fn content_streams(pdf: &PdfDocument) -> Result<Content> {
+    // The first walk notes each place (key and parent key) that references an object that is not a stream.
+    // The second walk reads each such object in each of its places, so a role goes through references.
+    let mut first = Roles::default();
+    for number in 1..pdf.count_objects()? as i32 {
+        if let Some(value) = resolve(pdf, number)? {
+            first.walk(&value, None, None, 0)?;
+        }
+    }
+    let places = first.places;
+    // A hostile file can give an object many places, and each place is a new walk of the object.
+    if places.values().any(|places| places.len() > MAX_PLACES) {
+        return Err(Failure::new(ErrorCode::UnsupportedFile, "content (places)"));
+    }
+    let mut roles = Roles::default();
+    // The pages of the page tree: MuPDF uses them also without /Type (pdf-page.c). Their contents get the
+    // resources of the page, also inherited ones.
+    let mut tree = Vec::new();
+    for index in 0..crate::worker::count(pdf)? {
+        let page = pdf.find_page(index as i32)?;
+        if let Some(resources) = page.get_dict_inheritable("Resources")? {
+            for part in items_or_one(page.get_dict("Contents")?)? {
+                if part.is_indirect()? {
+                    tree.push((part.as_indirect()?, resources.clone()));
+                }
+            }
+        }
+    }
+    for number in 1..pdf.count_objects()? as i32 {
+        let Some(value) = resolve(pdf, number)? else {
+            continue;
+        };
+        match places.get(&number) {
+            Some(places) => {
+                for (key, parent) in places {
+                    roles.walk(&value, key.as_deref(), parent.as_deref(), 0)?;
+                }
+            }
+            None => roles.walk(&value, None, None, 0)?,
+        }
+    }
+    let mut found = Vec::new();
+    for number in &roles.content {
+        if pdf.new_indirect(*number, 0)?.is_stream()? {
+            found.push(*number);
+        }
+    }
+    found.sort_unstable();
+    let letters: Vec<_> = tree
+        .into_iter()
+        .chain(roles.pages)
+        .chain(roles.letters)
+        .filter(|(number, _)| found.binary_search(number).is_ok())
+        .collect();
+    // The streams with resources of their owner come first, in the sequence that the walk found them.
+    let mut streams: Vec<i32> = Vec::new();
+    let mut first: HashSet<i32> = HashSet::new();
+    for (number, _) in &letters {
+        if first.insert(*number) {
+            streams.push(*number);
+        }
+    }
+    streams.extend(found.into_iter().filter(|number| !first.contains(number)));
+    Ok(Content { streams, letters })
+}
+
+/// The value of an object. An object that does not exist is None. An error stops the job.
+fn resolve(pdf: &PdfDocument, number: i32) -> Result<Option<PdfObject>> {
+    pdf.new_indirect(number, 0)?
+        .resolve()
+        .map_err(|_| Failure::new(ErrorCode::UnsupportedFile, "content (object)"))
+}
+
+/// The appearance streams without /Resources, with the resources that a viewer uses for them: /DR of the
+/// form for a field, the resources of the page for another annotation that one page lists.
+/// ponytail: an annotation that several pages list gets no resources (the filter then has none).
+pub fn appearance_resources(pdf: &PdfDocument) -> Result<Vec<(PdfObject, PdfObject)>> {
+    let form = pdf.catalog()?.get_dict("AcroForm")?;
+    let fields = form.map(|form| form.get_dict("DR")).transpose()?.flatten();
+    // The annotations of the pages: the number of pages that list each one, and the resources of the last.
+    let mut listed: HashMap<i32, (usize, Option<PdfObject>)> = HashMap::new();
+    let mut direct = Vec::new();
+    for index in 0..crate::worker::count(pdf)? {
+        let page = pdf.find_page(index as i32)?;
+        let resources = page.get_dict_inheritable("Resources")?;
+        for annot in items_or_one(page.get_dict("Annots")?)? {
+            if annot.is_indirect()? {
+                let entry = listed.entry(annot.as_indirect()?).or_insert((0, None));
+                entry.0 += 1;
+                entry.1 = resources.clone();
+            } else {
+                direct.push((annot, resources.clone()));
+            }
+        }
+    }
+    let mut annots = direct;
+    for number in 1..pdf.count_objects()? as i32 {
+        let Some(value) = resolve(pdf, number)? else {
+            continue;
+        };
+        if !value.is_dict()? || value.get_dict("AP")?.is_none() {
+            continue;
+        }
+        let resources = match listed.get(&number) {
+            Some((1, resources)) => resources.clone(),
+            _ => None,
+        };
+        annots.push((pdf.new_indirect(number, 0)?, resources));
+    }
+    let mut found = Vec::new();
+    for (annot, page) in annots {
+        let widget = name(&annot, "Subtype")?.as_deref() == Some("Widget");
+        let Some(resources) = (if widget { fields.clone() } else { page }) else {
+            continue;
+        };
+        let Some(looks) = annot.get_dict("AP")? else {
+            continue;
+        };
+        for index in 0..looks.dict_len()? as i32 {
+            let Some(look) = looks.get_dict_val(index)? else {
+                continue;
+            };
+            let mut streams = vec![look.clone()];
+            if !look.is_stream()? && look.is_dict()? {
+                streams = (0..look.dict_len()? as i32)
+                    .filter_map(|index| look.get_dict_val(index).transpose())
+                    .collect::<std::result::Result<_, mupdf::Error>>()?;
+            }
+            for stream in streams {
+                if stream.is_stream()? && stream.get_dict("Resources")?.is_none() {
+                    found.push((stream, resources.clone()));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Markers of photo metadata: EXIF, XMP (two forms) and IPTC (Photoshop).
+const MARKERS: [&[u8]; 5] = [
+    b"Exif\0\0",
+    b"<x:xmpmeta",
+    b"<?xpacket begin",
+    b"http://ns.adobe.com/xap/1.0/\0",
+    b"Photoshop 3.0\0",
+];
+/// Filters without loss and without a format of their own. Their decoded bytes are also searched.
+const PLAIN_FILTERS: [&[u8]; 10] = [
+    b"FlateDecode",
+    b"Fl",
+    b"LZWDecode",
+    b"LZW",
+    b"ASCIIHexDecode",
+    b"AHx",
+    b"ASCII85Decode",
+    b"A85",
+    b"RunLengthDecode",
+    b"RL",
+];
+
+/// The last check of clean, independent of the roles: true if a stream of the result has a marker of photo
+/// metadata. Attachments stay as they are, so their streams are not searched.
+///
+/// This function searches the raw bytes. The result is the list of streams whose decoded bytes the caller
+/// must also search (filters without loss, not images).
+pub fn metadata_in_raw(pdf: &PdfDocument) -> Result<Vec<crate::inline::Decode>> {
+    let mut attachments = HashSet::new();
+    for number in 1..pdf.count_objects()? as i32 {
+        if let Some(value) = resolve(pdf, number)? {
+            find_attachments(&value, &mut attachments, 0)?;
+        }
+    }
+    let mut decode = Vec::new();
+    for number in 1..pdf.count_objects()? as i32 {
+        let object = pdf.new_indirect(number, 0)?;
+        if attachments.contains(&number) || !object.is_stream()? {
+            continue;
+        }
+        if has_marker(&object.read_raw_stream()?) {
+            return Err(Failure::new(
+                ErrorCode::UnsupportedFile,
+                "metadata after clean",
+            ));
+        }
+        let image = name(&object, "Subtype")?.as_deref() == Some("Image");
+        let mut filters = Vec::new();
+        match object.get_dict("Filter")? {
+            Some(filter) if filter.is_array()? => {
+                for index in 0..filter.len()? as i32 {
+                    filters.extend(filter.get_array(index)?);
+                }
+            }
+            filter => filters.extend(filter),
+        }
+        let mut names = Vec::new();
+        for filter in &filters {
+            names.push(if filter.is_name()? {
+                filter.as_name()?
+            } else {
+                Vec::new()
+            });
+        }
+        let plain = |names: &[Vec<u8>]| {
+            names
+                .iter()
+                .all(|name| PLAIN_FILTERS.contains(&name.as_slice()))
+        };
+        // JPEG or JPEG 2000 data (in any stream): the pixels are not searched, but the data is, in the raw
+        // bytes or after the filters without loss before DCTDecode or JPXDecode.
+        let encoded = names
+            .last()
+            .is_some_and(|last| matches!(last.as_slice(), b"DCTDecode" | b"DCT" | b"JPXDecode"));
+        if encoded {
+            let first = &names[..names.len() - 1];
+            if !first.is_empty() && plain(first) {
+                decode.push(crate::inline::Decode {
+                    number,
+                    prefix: Some(first.len()),
+                });
+            }
+        } else if !image && !names.is_empty() && plain(&names) {
+            decode.push(crate::inline::Decode {
+                number,
+                prefix: None,
+            });
+        }
+    }
+    Ok(decode)
+}
+
+/// True if the data has a marker of photo metadata. One pass over the data.
+pub fn has_marker(data: &[u8]) -> bool {
+    (0..data.len()).any(|at| {
+        let rest = &data[at..];
+        b"E<hP".contains(&rest[0]) && MARKERS.iter().any(|marker| rest.starts_with(marker))
+    })
+}
+
+/// The streams of embedded files (/EF) and related files (/RF).
+fn find_attachments(value: &PdfObject, found: &mut HashSet<i32>, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(Failure::new(ErrorCode::UnsupportedFile, "content (depth)"));
+    }
+    if value.is_indirect()? {
+        return Ok(());
+    }
+    if value.is_array()? {
+        for index in 0..value.len()? as i32 {
+            if let Some(item) = value.get_array(index)? {
+                find_attachments(&item, found, depth + 1)?;
+            }
+        }
+    } else if value.is_dict()? {
+        for key in ["EF", "RF"] {
+            let Some(files) = value.get_dict(key)? else {
+                continue;
+            };
+            for index in 0..files.dict_len()? as i32 {
+                for file in items_or_one(files.get_dict_val(index)?)? {
+                    if file.is_indirect()? && file.is_stream()? {
+                        found.insert(file.as_indirect()?);
+                    }
+                }
+            }
+        }
+        for index in 0..value.dict_len()? as i32 {
+            if let Some(item) = value.get_dict_val(index)? {
+                find_attachments(&item, found, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True if a dictionary has the key "<inline>". MuPDF gives this name to inline images.
+pub fn has_inline_name(pdf: &PdfDocument) -> Result<bool> {
+    fn find(value: &PdfObject, depth: usize) -> Result<bool> {
+        if depth > MAX_DEPTH {
+            return Err(Failure::new(ErrorCode::UnsupportedFile, "content (depth)"));
+        }
+        if value.is_indirect()? {
+            return Ok(false);
+        }
+        if value.is_array()? {
+            for index in 0..value.len()? as i32 {
+                if let Some(item) = value.get_array(index)?
+                    && find(&item, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+        } else if value.is_dict()? {
+            if value.get_dict("<inline>")?.is_some() {
+                return Ok(true);
+            }
+            for index in 0..value.dict_len()? as i32 {
+                if let Some(item) = value.get_dict_val(index)?
+                    && find(&item, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    for number in 1..pdf.count_objects()? as i32 {
+        if let Some(value) = resolve(pdf, number)?
+            && find(&value, 0)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The items of an array, or the value itself.
+fn items_or_one(value: Option<PdfObject>) -> Result<Vec<PdfObject>> {
+    match value {
+        Some(value) if value.is_array()? => (0..value.len()? as i32)
+            .filter_map(|index| value.get_array(index).transpose())
+            .collect::<std::result::Result<_, mupdf::Error>>()
+            .map_err(Into::into),
+        Some(value) => Ok(vec![value]),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The place of a reference: its key, and the key of its dictionary.
+type Place = (Option<String>, Option<String>);
+
+#[derive(Default)]
+struct Roles {
+    content: HashSet<i32>,
+    /// For each object that is not a stream: the places (key, parent key) that reference it.
+    places: HashMap<i32, HashSet<Place>>,
+    /// Each content stream of a page, with the resources of the page (also inherited).
+    pages: Vec<(i32, PdfObject)>,
+    /// Each letter of a Type 3 font, with the resources of its font.
+    letters: Vec<(i32, PdfObject)>,
+}
+
+impl Roles {
+    /// `key`: the key of this value in its dictionary. `parent`: the key of that dictionary.
+    fn walk(
+        &mut self,
+        value: &PdfObject,
+        key: Option<&str>,
+        parent: Option<&str>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Failure::new(ErrorCode::UnsupportedFile, "content (depth)"));
+        }
+        if value.is_indirect()? {
+            return self.reference(value, key, parent);
+        }
+        if value.is_array()? {
+            let first = value
+                .get_array(0)?
+                .filter(|first| first.is_name().unwrap_or(false));
+            let first = first.map(|first| first.as_name()).transpose()?;
+            for index in 0..value.len()? as i32 {
+                let Some(item) = value.get_array(index)? else {
+                    continue;
+                };
+                // Color spaces: the profile of ICCBased, the function of Separation and DeviceN, the table of Indexed.
+                let data = match first.as_deref() {
+                    Some(b"ICCBased") => index == 1,
+                    Some(b"Separation" | b"DeviceN" | b"Indexed" | b"I") => index == 3,
+                    _ => false,
+                };
+                if data && item.is_indirect()? {
+                    continue;
+                }
+                self.walk(&item, key, parent, depth + 1)?;
+            }
+        } else if value.is_dict()? {
+            // The contents of a page use the resources of the page, also inherited ones.
+            if matches!(name(value, "Type")?.as_deref(), Some("Page" | "Template"))
+                && let Some(resources) = value.get_dict_inheritable("Resources")?
+            {
+                // The first pass gives each page of the page tree one content stream. A page outside the tree
+                // can have parts that share a state; the filter of one part cannot see the others.
+                let parts = items_or_one(value.get_dict("Contents")?)?;
+                if parts.len() > 1 {
+                    return Err(Failure::new(
+                        ErrorCode::UnsupportedFile,
+                        "content (page parts)",
+                    ));
+                }
+                for part in parts {
+                    if part.is_indirect()? {
+                        self.pages.push((part.as_indirect()?, resources.clone()));
+                    }
+                }
+            }
+            if name(value, "Subtype")?.as_deref() == Some("Type3")
+                && let Some(letters) = value.get_dict("CharProcs")?
+            {
+                let resources = value.get_dict("Resources")?;
+                for index in 0..letters.dict_len()? as i32 {
+                    if let (Some(letter), Some(resources)) =
+                        (letters.get_dict_val(index)?, &resources)
+                        && letter.is_indirect()?
+                    {
+                        self.letters
+                            .push((letter.as_indirect()?, resources.clone()));
+                    }
+                }
+            }
+            for index in 0..value.dict_len()? as i32 {
+                let (Some(name), Some(item)) =
+                    (value.get_dict_key(index)?, value.get_dict_val(index)?)
+                else {
+                    continue;
+                };
+                let name = String::from_utf8_lossy(&name.as_name()?).into_owned();
+                // A dictionary under /N, /R or /D of /AP has the states of an appearance.
+                let place = match (key, parent) {
+                    (Some("N" | "R" | "D"), Some("AP")) => Some("AP state"),
+                    _ => key,
+                };
+                self.walk(&item, Some(&name), place, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reference(
+        &mut self,
+        value: &PdfObject,
+        key: Option<&str>,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        // In a dictionary of resources the key is a name, not a role.
+        let named = parent.is_some_and(|parent| RESOURCE_MAPS.contains(&parent));
+        let content = !named
+            && (key.is_some_and(|key| CONTENT_KEYS.contains(&key))
+                || parent.is_some_and(|parent| CONTENT_PARENTS.contains(&parent)));
+        let data = !named
+            && (key.is_some_and(|key| DATA_KEYS.contains(&key))
+                || parent.is_some_and(|parent| DATA_PARENTS.contains(&parent)));
+        if !value.is_stream()? {
+            if value.is_dict()? || value.is_array()? {
+                let place = (key.map(str::to_owned), parent.map(str::to_owned));
+                let places = self.places.entry(value.as_indirect()?).or_default();
+                places.insert(place);
+            }
+            return Ok(());
+        }
+        if !content && data {
+            return Ok(());
+        }
+        // Without a known place: a stream that claims to be data is data, if no content place uses it.
+        let claims = |key: &str| value.get_dict(key).map(|value| value.is_some());
+        let claims_data = matches!(
+            name(value, "Subtype")?.as_deref(),
+            Some("Image" | "PS" | "XML" | "Type1C" | "CIDFontType0C" | "OpenType" | "3D")
+        ) || matches!(
+            name(value, "Type")?.as_deref(),
+            Some("EmbeddedFile" | "Metadata" | "ObjStm" | "XRef" | "3D" | "Halftone")
+        ) || claims("ShadingType")?
+            || claims("FunctionType")?
+            || claims("HalftoneType")?
+            || claims("Length1")?
+            || claims("N")?;
+        // A form is content, also with other keys of data.
+        let form = name(value, "Subtype")?.as_deref() == Some("Form") || claims("BBox")?;
+        if content || form || !claims_data {
+            self.content.insert(value.as_indirect()?);
+        }
+        Ok(())
+    }
+}
+
 fn name(object: &PdfObject, key: &str) -> Result<Option<String>> {
     match object.get_dict(key)? {
         Some(value) if value.is_name()? => Ok(Some(
@@ -478,6 +828,16 @@ fn name(object: &PdfObject, key: &str) -> Result<Option<String>> {
 /// A JPEG file without EXIF, XMP, IPTC, comments, thumbnails and the data after its end.
 /// Only the orientation of the EXIF data stays, so the photo does not turn. None: the file is not complete.
 pub fn jpeg(data: &[u8]) -> Option<Vec<u8>> {
+    jpeg_with(data, true)
+}
+
+/// A JPEG image in a PDF file. A PDF reader does not use the EXIF orientation (MuPDF reads it only for
+/// image files, fitz/image.c), so nothing of EXIF stays.
+fn jpeg_in_pdf(data: &[u8]) -> Option<Vec<u8>> {
+    jpeg_with(data, false)
+}
+
+fn jpeg_with(data: &[u8], orientation_stays: bool) -> Option<Vec<u8>> {
     if !data.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
@@ -513,7 +873,8 @@ pub fn jpeg(data: &[u8]) -> Option<Vec<u8>> {
                 clean.extend(segment(0xE0, &[&body[..12], &[0, 0]].concat()));
             }
             0xE1 if body.starts_with(b"Exif\0\0") => {
-                if let Some(turn) = orientation(&body[6..]).filter(|turn| *turn != 1) {
+                let turn = orientation(&body[6..]).filter(|turn| *turn != 1 && orientation_stays);
+                if let Some(turn) = turn {
                     clean.extend(segment(0xE1, &[b"Exif\0\0", &exif(turn)[..]].concat()));
                 }
             }
@@ -679,81 +1040,152 @@ fn the_orientation_stays_and_an_incomplete_file_fails() {
     // A restart marker with fill bytes is part of the compressed pixels.
     let restart = b"\xFF\xD8\xFF\xDA\0\x02\x12\xFF\xFF\xD0\x34\xFF\xD9";
     assert_eq!(jpeg(restart).unwrap(), restart);
-    assert!(jpeg_inline(b"q BI /W 1 /H 1 /F /DCT ID \xFF\xD8 EI Q"));
-    assert!(jpeg_inline(b"BI/F[/AHx/JPXDecode]ID x EI"));
-    // Text, hex strings and comments that look like an inline image are not one.
-    assert!(!jpeg_inline(
-        b"BT (Use BI /F /DCTDecode ID as an example) Tj ET"
-    ));
-    assert!(!jpeg_inline(
-        b"BT (a \\) (b) BI /F /DCT ID) Tj (c\\\\) Tj ET"
-    ));
-    assert!(!jpeg_inline(
-        b"BT <4249202F4443> Tj ET % BI /F /DCT ID\nq Q"
-    ));
-    assert!(jpeg_inline(
-        b"BT (x (y) z) Tj ET % note\nBI /W 1 /F /JPX ID \x00 EI"
-    ));
-    assert!(!jpeg_inline(
-        b"q BI /W 1 /H 1 /CS /G /BPC 8 ID \x80 EI Q BT (BIG /DCT text ID) Tj ET"
-    ));
-    // The pixels of an image without a filter can contain " EI (". The length of the data is exact,
-    // so the JPEG image after it stops the job.
-    let tricky = b"q BI /W 8 /H 1 /CS /G /BPC 8 ID \x00\x20\x45\x49\x20\x28\x01\x02 EI Q ";
-    assert!(!jpeg_inline(tricky));
-    let jpeg_after = [
-        &tricky[..],
-        b"q BI /W 1 /H 1 /CS /RGB /BPC 8 /F /DCT ID \xFF\xD8\xFF\xE1 EI Q",
-    ]
-    .concat();
-    assert!(jpeg_inline(&jpeg_after));
-    // Rows round up to whole bytes. An image mask has 1 bit for each pixel.
-    assert!(!jpeg_inline(
-        b"BI /W 9 /H 2 /IM true ID \x45\x49\x20\x28 EI BI /W 1 /H 1 /CS /G /BPC 8 ID x EI"
-    ));
-    assert!(!jpeg_inline(
-        b"BI /W 2 /H 1 /CS [/I /RGB 1 <00FF00 0000FF>] /BPC 8 ID \x01\x00 EI"
-    ));
-    // ASCIIHex and ASCII85 data end at their own markers. A length (PDF 2.0) is exact for each filter.
-    assert!(!jpeg_inline(
-        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID 20 E0> EI"
-    ));
-    assert!(!jpeg_inline(
-        b"BI /W 2 /H 1 /CS /G /BPC 8 /F [/A85 /Fl] ID 9jqo^~> EI"
-    ));
-    assert!(!jpeg_inline(
-        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl /L 3 ID \x20EI EI"
-    ));
-    // The end is not certain: the job stops.
-    for unknown in [
-        &b"BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID xy EI"[..],
-        b"BI /W 2 /H 1 /CS /CS0 /BPC 8 ID xy EI",
-        b"BI /W 2 /H 1 /CS /G ID xy EI",
-        b"BI /W 2 /H 1 /CS /G /BPC 8 ID x",
-        b"BI /W 2 /H 1 /CS /G /BPC 8",
-        b"BI /W 99999999999 /H 99999999999 /CS /G /BPC 8 ID xy EI",
-    ] {
-        assert!(jpeg_inline(unknown), "{}", String::from_utf8_lossy(unknown));
+}
+
+/// Each stream under a data key keeps its bytes. This list is a copy on purpose: if a key goes from
+/// DATA_KEYS, this test fails, and the reason must be clear.
+#[test]
+fn the_streams_of_data_are_not_content() {
+    let keys = [
+        "FontFile",
+        "FontFile2",
+        "FontFile3",
+        "ToUnicode",
+        "CIDToGIDMap",
+        "CIDSet",
+        "Encoding",
+        "UseCMap",
+        "SMask",
+        "Mask",
+        "JBIG2Globals",
+        "Image",
+        "Alternates",
+        "DestOutputProfile",
+        "Lookup",
+        "Function",
+        "Functions",
+        "TR",
+        "TR2",
+        "BG",
+        "BG2",
+        "UCR",
+        "UCR2",
+        "HT",
+        "TransferFunction",
+        "SpotFunction",
+        "Shading",
+        "Metadata",
+        "Thumb",
+        "Private",
+        "Data",
+        "PieceInfo",
+        "JS",
+        "XFA",
+        "V",
+        "DV",
+        "RV",
+        "PS",
+        "Sound",
+        "Poster",
+        "D",
+        "3DD",
+        "Stream",
+        "Asset",
+        "Certs",
+        "OCSPs",
+        "CRLs",
+        "Cert",
+        "OCSP",
+        "CRL",
+        "TS",
+        "Reference",
+        "RC",
+        "EmbeddedFile",
+        "AF",
+    ];
+    let places = keys
+        .iter()
+        .map(|key| format!("/{key} 5 0 R"))
+        .chain(
+            [
+                "/EF<</F 5 0 R>>",
+                "/RF<</F[(a) 5 0 R]>>",
+                "/HT<</Type/Halftone/HalftoneType 5/Cyan 5 0 R>>",
+                // A script of an action: /D here is an event, not an appearance.
+                "/AA<</D<</S/JavaScript/JS 5 0 R>>>>",
+                // An indirect dictionary of embedded files, and a file without /Type.
+                "/EF 6 0 R",
+            ]
+            .map(String::from),
+        )
+        .chain(
+            [
+                "/CS[/ICCBased 5 0 R]",
+                "/CS[/Separation/S/DeviceGray 5 0 R]",
+                "/CS[/Indexed/DeviceRGB 1 5 0 R]",
+            ]
+            .map(String::from),
+        );
+    let content = |place: &str| {
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R/Extra<<{place}>>>> endobj\n2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj\n5 0 obj <</Length 4>> stream\nBI x\nendstream endobj\n{}trailer <</Root 1 0 R>>\n",
+            match place {
+                "/XFA 6 0 R" | "/DSS<</Certs 6 0 R>>" => "6 0 obj [(template) 5 0 R] endobj\n",
+                "/DR<</XObject 6 0 R>>" => "6 0 obj <</D 5 0 R>> endobj\n",
+                _ if place.contains("6 0 R") => "6 0 obj <</F 5 0 R>> endobj\n",
+                _ => "",
+            }
+        );
+        let pdf = PdfDocument::from_copied_bytes(pdf.as_bytes()).unwrap();
+        content_streams(&pdf).unwrap().streams
+    };
+    for place in places {
+        assert_eq!(content(&place), Vec::<i32>::new(), "{place}");
     }
-    // Flate data has an exact end: the end of the zlib stream, also with " EI (" in the data.
-    use std::io::Write;
-    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
-    zlib.write_all(b"\x00\x20\x45\x49\x20\x28\x01\x02").unwrap();
-    let flate = [
-        &b"q BI /W 8 /H 1 /CS /G /BPC 8 /F /Fl ID "[..],
-        &zlib.finish().unwrap(),
-        b" EI Q ",
-    ]
-    .concat();
-    assert_eq!(inline_problem(&flate), None);
-    let jpeg_after = [&flate[..], b"BI /W 1 /H 1 /F /DCT ID \xFF\xD8 EI"].concat();
-    assert_eq!(inline_problem(&jpeg_after), Some(Problem::Jpeg));
-    // Damaged Flate data, LZW and RunLength: the end is not certain.
-    for unknown in [
-        &b"BI /W 2 /H 1 /CS /G /BPC 8 /F /Fl ID xy EI"[..],
-        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /LZW ID xy EI",
-        b"BI /W 2 /H 1 /CS /G /BPC 8 /F /RL ID xy EI",
-    ] {
-        assert_eq!(inline_problem(unknown), Some(Problem::Boundary));
+    // A stream under an unknown key, or under a content key, is content.
+    assert_eq!(content("/Unknown 5 0 R"), [5]);
+    assert_eq!(content("/AP<</D 5 0 R>>"), [5]);
+    assert_eq!(content("/MK<</I 5 0 R>>"), [5]);
+    assert_eq!(content("/AP<</N<</On 5 0 R>>>>"), [5]);
+    // A role goes through references to dictionaries and arrays.
+    assert_eq!(content("/XFA 6 0 R"), Vec::<i32>::new());
+    assert_eq!(content("/DSS<</Certs 6 0 R>>"), Vec::<i32>::new());
+    assert_eq!(content("/DR<</XObject 6 0 R>>"), [5]);
+    // In a dictionary of resources the name is not a role: a form stays content.
+    assert_eq!(content("/XObject<</Image 5 0 R/D 5 0 R>>"), [5]);
+}
+
+/// A file with very deep nesting, or with one object under very many names, stops the job.
+#[test]
+fn deep_or_wide_files_stop() {
+    let roles = |place: &str, extra: &str| {
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R/Extra<<{place}>>>> endobj\n2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj\n5 0 obj <</Length 4>> stream\nBI x\nendstream endobj\n{extra}trailer <</Root 1 0 R>>\n"
+        );
+        let pdf = PdfDocument::from_copied_bytes(pdf.as_bytes()).unwrap();
+        content_streams(&pdf)
+            .map(|_| ())
+            .map_err(|failure| failure.cause)
+    };
+    // MuPDF does not parse more than about 245 levels in a file, so the deep object is made in memory.
+    let pdf = PdfDocument::from_copied_bytes(
+        b"%PDF-1.7\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[]/Count 0>> endobj\ntrailer <</Root 1 0 R>>\n",
+    )
+    .unwrap();
+    let mut deep = pdf.new_array().unwrap();
+    for _ in 0..300 {
+        let mut outer = pdf.new_array().unwrap();
+        outer.array_push(deep).unwrap();
+        deep = outer;
     }
+    pdf.catalog().unwrap().dict_put("Extra", deep).unwrap();
+    let result = content_streams(&pdf)
+        .map(|_| ())
+        .map_err(|failure| failure.cause);
+    assert_eq!(result, Err("content (depth)".to_owned()));
+    let wide: String = (0..257).map(|index| format!("/K{index} 6 0 R")).collect();
+    let object = "6 0 obj <</X 5 0 R>> endobj\n";
+    assert_eq!(roles(&wide, object), Err("content (places)".to_owned()));
+    let enough: String = (0..256).map(|index| format!("/K{index} 6 0 R")).collect();
+    assert_eq!(roles(&enough, object), Ok(()));
 }

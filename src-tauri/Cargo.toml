@@ -30,8 +30,9 @@ mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "80e7792bc1b1b620f
 getrandom = "0.4"
 # The normalization of new PDF passwords (SASLprep), the same as lopdf. Already in the tree through lopdf.
 stringprep = "0.1.5"
-# The exact end of Flate data in an inline image (clean). Already in the tree.
-flate2 = "1.1.11"
+# The content filter of MuPDF with an image callback (src/inline.rs). The rev must equal the rev of mupdf, and
+# MUPDF_VERSION in src/inline.rs must equal FZ_VERSION of that commit (mupdf-sys/mupdf/include/mupdf/fitz/version.h).
+mupdf-sys = { git = "https://github.com/messense/mupdf-rs", rev = "80e7792bc1b1b620fa03816fccf02ab4b7db7a1b", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"

@@ -142,7 +142,29 @@ export type ErrorCode =
  * clean Q (PDF files, JPEG and PNG; not GIF, TIFF or BMP): removes the metadata (author, dates, program, XMP, hidden data;
  *   in photos the location and the camera). It is not a tool to redact content. These stay: the content, the attachments
  *   (without their dates), the color profiles of photos, the orientation of a photo, and comments in the tile parts of
- *   JPEG 2000 images. A JPEG inline image in a page stops the job (damaged_file).
+ *   JPEG 2000 images. MuPDF writes all the content streams again, and each inline image gets new data from its pixels.
+ *   Streams of data (fonts, images, color profiles, functions, embedded files, media, signature data) keep their bytes.
+ *   A stream that the file uses in an unknown place is written again as content: it keeps only what MuPDF reads as
+ *   content (usually nothing). Appearances that no page shows and hidden pages (/Names /Templates) stay, and their
+ *   content is written again too.
+ *   An inline image in a color space without a device name (CalRGB, Lab, a separation) gets RGB pixels.
+ *   Known limit: an inline image mask keeps its compressed bytes (a mask has no metadata format, but its bytes stay).
+ *   clean stops the job (unsupported_file) for: a JPEG or JPEG 2000 inline image mask, a dictionary key <inline>,
+ *   objects nested more than 256 levels deep, a page outside the page tree with more than one content part, a result with an EXIF, XMP or IPTC marker
+ *   that the last check finds, and a stream of the result that MuPDF cannot decode without a warning (also a
+ *   warning after all the data, for example a wrong zlib checksum: fail closed).
+ *   The last check reads the result: the raw bytes of each stream that is not an attachment, the decoded bytes of
+ *   streams with only filters without loss (Flate, LZW, ASCIIHex, ASCII85, RunLength), and the JPEG or JPEG 2000
+ *   data of an image behind such filters. Its limits: it does not decode the pixels of images, so it does not
+ *   search encoded inline images inside a kept data stream, nor the padding bits of raw images below 8 bits.
+ *   file_too_large: an inline image over 100 M pixels, inline images over 400 MB of pixels in total, more than
+ *   1 GB of memory for MuPDF, or a stream of the result over 256 MB of memory to decode (MuPDF reserves 3 times
+ *   the compressed size of Flate) or a compression bomb. The limit for each stream of the last check can stop
+ *   inline images below the 400 MB total (their raw pixels are in content streams).
+ *   Other known limits: an empty marked sequence (/Span <</MCID n>> BDC EMC) goes, because the filter writes a tag
+ *   only when content follows; the structure tree then points to a missing MCID. Tags with content stay.
+ *   One object under more than 256 different names stops the job (unsupported_file), also in a valid file.
+ *   Forms in forms can make the filter run very long; the time limit of the job then stops it.
  * restrict: print(no,yes) copy(no,yes) edit(no,yes) owner_password* (not for locked files or files with restrictions). The file opens without a password. unlock with the owner password removes the restrictions.
  * Presets (names in the language of the system at the first start): "Listo para mandar" merge + compress,
  * "Fotos a PDF liviano" image_to_pdf + compress (level high), "Compartir sin rastros" clean + compress, "Confidencial" clean + protect.

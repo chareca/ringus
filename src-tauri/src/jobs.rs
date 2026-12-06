@@ -365,6 +365,17 @@ impl Jobs {
         replies: &Receiver<Reply>,
         progress: impl Fn(Progress),
     ) -> Result<T, Failure> {
+        // A cancel can wait in the channel: it came after the result of the previous step of a chain.
+        let queued = || match replies.try_recv() {
+            Ok(Reply::Error(failure)) => Err(failure),
+            // Nothing comes after the result of a worker. A reply here is an error in this code.
+            Ok(_) => Err(Failure::new(ErrorCode::Internal, "reply after the result")),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(Failure::new(ErrorCode::Internal, "channel"))
+            }
+        };
+        queued()?;
         let mut command = Command::new(&self.exe);
         command
             .arg("--worker")
@@ -381,6 +392,11 @@ impl Jobs {
             Failure::new(ErrorCode::Internal, format!("start: {:?}", error.kind()))
         })?;
 
+        if let Err(failure) = queued() {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            return Err(failure);
+        }
         // The worker stops when this pipe closes. Thus it also stops when the app stops.
         let mut stdin = worker.stdin.take().unwrap();
         let stdout = worker.stdout.take().unwrap();
@@ -550,4 +566,28 @@ fn place(from: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
         let _ = fs::remove_file(&target);
     })?;
     Ok(target)
+}
+
+/// A cancel that waits in the channel stops the next step before its worker starts. The program does not
+/// exist, so a start would give another error.
+#[test]
+fn a_queued_cancel_stops_before_the_worker() {
+    let jobs = Jobs::new(PathBuf::from("/nonexistent/ringus-worker"));
+    let (sender, replies) = channel();
+    sender
+        .send(Reply::Error(ErrorCode::Cancelled.into()))
+        .unwrap();
+    let request = Request::Locked { paths: Vec::new() };
+    let result: Result<Vec<bool>, Failure> = jobs.call(request, sender.clone(), &replies, |_| {});
+    assert_eq!(
+        result.map_err(|failure| failure.code),
+        Err(ErrorCode::Cancelled)
+    );
+    // Without a cancel, the start fails.
+    let request = Request::Locked { paths: Vec::new() };
+    let result: Result<Vec<bool>, Failure> = jobs.call(request, sender, &replies, |_| {});
+    assert_eq!(
+        result.map_err(|failure| failure.cause),
+        Err("start: NotFound".to_owned())
+    );
 }

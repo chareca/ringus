@@ -3,6 +3,7 @@
 mod clean;
 pub mod cli;
 mod copy;
+mod inline;
 pub mod jobs;
 pub mod rings;
 pub mod tools;

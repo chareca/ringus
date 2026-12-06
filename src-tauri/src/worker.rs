@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use crate::{
     clean,
     copy::Source,
+    inline,
     jobs::{Reply, Request},
     tools::{self, ErrorCode, Failure, Job, Kind, Page, Progress, parse_pages},
 };
@@ -87,6 +88,18 @@ fn stop_with_app() {
         }
     }
     std::process::exit(1);
+}
+
+/// The limit of the decoded data of the inline images of one file. The tests can make it smaller.
+fn inline_budget() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(budget) = env::var("RINGUS_INLINE_BUDGET")
+        .ok()
+        .and_then(|budget| budget.parse().ok())
+    {
+        return budget;
+    }
+    inline::MAX_INLINE_BYTES
 }
 
 /// Microsoft markitdown, from the resources of the app. An old one from PATH can have security errors.
@@ -640,6 +653,11 @@ impl Run<'_> {
                 }
                 _ => error,
             })?;
+        if job.tool == "clean" {
+            // The rewrite of a large file gives no progress.
+            ask_more_time(count(&pdf)?);
+            pdf = self.rewrite_content(&pdf, job.password.as_deref().filter(|_| locked))?;
+        }
         if job.tool == "unlock" && !locked {
             // A file with restrictions: the password is the owner password, which removes them.
             if pdf.permissions().is_all() {
@@ -768,11 +786,92 @@ impl Run<'_> {
         }
         let target = self.create(input, None, "pdf")?;
         self.save(&pdf, &target, encryption, password, (permissions, owner))?;
+        if job.tool == "clean" {
+            // MuPDF read the rewritten file lazily until the save. ponytail: a failed delete is not logged;
+            // the job folder goes at the end of the job.
+            drop(pdf);
+            for name in ["content.pdf", "streams.pdf"] {
+                let _ = fs::remove_file(self.folder.join(name));
+            }
+            // The last check reads the file that the user gets, without the roles of the streams.
+            let checked = (|| {
+                let (result, _) = open(&target, password)?;
+                ask_more_time(count(&result)?);
+                let decode = clean::metadata_in_raw(&result)?;
+                drop(result);
+                inline::check_decoded(&target, password, &decode)
+            })();
+            if let Err(failure) = checked {
+                let _ = fs::remove_file(&target);
+                return Err(failure);
+            }
+        }
         if job.tool == "compress" && fs::metadata(&target)?.len() >= fs::metadata(input)?.len() {
             // fs::copy also copies the permissions.
             io::copy(&mut fs::File::open(input)?, &mut fs::File::create(&target)?)?;
         }
         Ok(())
+    }
+
+    /// MuPDF writes all the content streams again, with new data for each inline image: first the pages with
+    /// their comments and fields, then each other stream that has a content role or no known role.
+    /// The encryption and the restrictions must stay, also of a file without a password.
+    fn rewrite_content(&self, pdf: &PdfDocument, password: Option<&str>) -> Result<PdfDocument> {
+        let path = |name: &str| self.folder.join(name).to_string_lossy().into_owned();
+        let (pages, streams) = (path("content.pdf"), path("streams.pdf"));
+        let encryption = |pdf: &PdfDocument| -> Result<(bool, u32)> {
+            Ok((
+                pdf.trailer()?.get_dict("Encrypt")?.is_some(),
+                pdf.permissions().bits(),
+            ))
+        };
+        let before = encryption(pdf)?;
+        // The callback of MuPDF names each inline image "<inline>". An XObject with this name would look the same.
+        if clean::has_inline_name(pdf)? {
+            return Err(Failure::new(
+                ErrorCode::UnsupportedFile,
+                "inline image name",
+            ));
+        }
+        // The first pass reads a copy of the document that open_to_change loaded fully, not the input:
+        // a repair during the first pass could drop its own work (pdf_forget_xref in pdf-repair.c).
+        // An appearance without /Resources gets the resources that a viewer uses for it, so the filter keeps
+        // its fonts and images. The input file does not change: this is the loaded copy.
+        for (mut stream, resources) in clean::appearance_resources(pdf)? {
+            stream.dict_put("Resources", resources)?;
+        }
+        let loaded = path("loaded.pdf");
+        let mut options = PdfWriteOptions::default();
+        options.set_encryption(Encryption::Keep);
+        pdf.save_with_options(&loaded, options)?;
+        let budget = inline_budget();
+        let budget = inline::rewrite(&loaded, password, &pages, budget)?;
+        let _ = fs::remove_file(&loaded);
+        let mut result = open_to_change(&pages, password)?.0;
+        // The second pass always runs: a file with pages has content streams. It writes all of them again,
+        // also those of the first pass. A page content and a Type 3 letter get the resources of their owner,
+        // so the filter keeps their images and graphics states. Readers use the resources of the owner.
+        let others = clean::content_streams(&result)?;
+        for (number, resources) in &others.letters {
+            let mut letter = result.new_indirect(*number, 0)?;
+            if letter.get_dict("Resources")?.is_none() {
+                letter.dict_put("Resources", resources.clone())?;
+            }
+        }
+        let source = path("letters.pdf");
+        let mut options = PdfWriteOptions::default();
+        options.set_encryption(Encryption::Keep);
+        result.save_with_options(&source, options)?;
+        inline::rewrite_streams(&source, password, &others.streams, &streams, budget)?;
+        // MuPDF reads a file lazily: the old document goes before its file.
+        result = open_to_change(&streams, password)?.0;
+        // ponytail: a failed delete is not logged; the job folder goes at the end of the job.
+        let _ = fs::remove_file(&pages);
+        let _ = fs::remove_file(&source);
+        if encryption(&result)? != before {
+            return Err(Failure::new(ErrorCode::Internal, "content (encryption)"));
+        }
+        Ok(result)
     }
 
     /// Only clean accepts images. A new encoding is not necessary: the pixels stay the same.
