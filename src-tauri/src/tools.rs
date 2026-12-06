@@ -90,7 +90,7 @@ pub struct FileInfo {
     pub path: String,
     pub kind: Kind,
     pub locked: bool,
-    /// The file opens without a password, but it has restrictions. The owner password removes them (unlock).
+    /// The file opens without a password, but it has restrictions. unlock removes them, without a password.
     #[serde(skip)]
     pub restricted: bool,
     /// The file opens without a password, and its restrictions do not permit copies. pdf_to_image ignores

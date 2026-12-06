@@ -1141,9 +1141,9 @@ fn unlock_frees_the_file_and_no_copy_gets_a_note() {
             .is_none()
     );
 
-    let ringus = |file: &str| {
+    let ringus = |tool: &str, file: &str| {
         let output = app(&dir)
-            .args(["pdf_to_image", file])
+            .args([tool, file])
             .current_dir(&dir)
             .stdin(Stdio::null())
             .output()
@@ -1154,8 +1154,23 @@ fn unlock_frees_the_file_and_no_copy_gets_a_note() {
         )
     };
     let note = "note: restricted.pdf does not allow copying; Ringus converts it anyway.\n";
-    assert_eq!(ringus("restricted.pdf"), (0, note.to_owned()));
-    assert_eq!(ringus("plain.pdf"), (0, String::new()));
+    assert_eq!(
+        ringus("pdf_to_image", "restricted.pdf"),
+        (0, note.to_owned())
+    );
+    assert_eq!(ringus("pdf_to_image", "plain.pdf"), (0, String::new()));
+    // unlock of a file with restrictions on the command line: no password, no question (stdin is empty).
+    assert_eq!(ringus("unlock", "restricted.pdf"), (0, String::new()));
+    let open = dir.join("restricted-unlocked.pdf");
+    let pdf = PdfDocument::open(open.to_str().unwrap()).unwrap();
+    assert!(pdf.permissions().is_all());
+    assert!(
+        pdf.trailer()
+            .unwrap()
+            .get_dict("Encrypt")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1350,9 +1365,9 @@ fn merge_and_protect_refuse_restrictions() {
     let one = jobs(&dir).inspect(vec![copy.clone()]).unwrap().tools;
     assert!(!one.contains(&"protect") && !one.contains(&"restrict") && one.contains(&"compress"));
 
-    // unlock (with the owner password), then merge, then restrict.
+    // unlock (no password: the file opens without one), then merge, then restrict.
     let job = Job {
-        password: Some("owner".into()),
+        password: None,
         ..chain(
             "unlock",
             &[&copy, &edit],
@@ -3084,7 +3099,7 @@ fn clean_removes_the_metadata_of_a_pdf() {
 }
 
 #[test]
-fn restrict_needs_the_owner_password() {
+fn restrict_and_unlock_without_a_password() {
     use mupdf::pdf::Permission;
     let dir = folder("restrict");
     let input = pdf(&dir, "x.pdf", &["uno"]);
@@ -3131,7 +3146,7 @@ fn restrict_needs_the_owner_password() {
         Err(ErrorCode::Restricted)
     );
 
-    // unlock with the owner password removes the restrictions. inspect offers it, but not as the first tool.
+    // unlock removes the restrictions. inspect offers it, but not as the first tool.
     let jobs = jobs(&dir);
     let found = jobs.inspect(vec![file.clone()]).unwrap();
     assert!(!found.files[0].locked);
@@ -3146,20 +3161,21 @@ fn restrict_needs_the_owner_password() {
         };
         jobs.run(job, |_| {})
     };
-    assert_eq!(unlock(None), Err(ErrorCode::PasswordRequired));
-    assert_eq!(unlock(Some("other")), Err(ErrorCode::WrongPassword));
-    assert_eq!(unlock(Some("")), Err(ErrorCode::WrongPassword));
-    let open = unlock(Some("dueño 1")).unwrap().remove(0);
-    let pdf = PdfDocument::open(open.to_str().unwrap()).unwrap();
-    assert!(pdf.permissions().is_all());
-    assert!(
-        pdf.trailer()
-            .unwrap()
-            .get_dict("Encrypt")
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(texts(open.to_str().unwrap()), ["uno"]);
+    // The file opens without a password: unlock needs none, and it ignores a wrong one.
+    for password in [None, Some("other"), Some(""), Some("dueño 1")] {
+        let open = unlock(password).unwrap().remove(0);
+        let pdf = PdfDocument::open(open.to_str().unwrap()).unwrap();
+        assert!(pdf.permissions().is_all(), "{password:?}");
+        assert!(
+            pdf.trailer()
+                .unwrap()
+                .get_dict("Encrypt")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(texts(open.to_str().unwrap()), ["uno"]);
+        fs::remove_file(open).unwrap();
+    }
     assert_eq!(
         run(&dir, "unlock", &[&input], &[]),
         Err(ErrorCode::UnsupportedFile)
@@ -4453,6 +4469,34 @@ fn chains_and_rings_on_the_command_line() {
     assert_eq!((code, errors.as_str()), (0, ""));
     let mut pdf = PdfDocument::open(output.trim()).unwrap();
     assert!(pdf.needs_password().unwrap() && pdf.authenticate("5678").unwrap());
+    // A file with restrictions that opens without a password: unlock reads no password from stdin.
+    let restricted = dir.join("restricted.pdf").to_str().unwrap().to_owned();
+    let mut options = mupdf::pdf::PdfWriteOptions::default();
+    options
+        .set_encryption(mupdf::pdf::Encryption::Aes256)
+        .set_owner_password("owner")
+        .set_permissions(mupdf::pdf::Permission::PRINT);
+    let source = PdfDocument::open(dir.join("a.pdf").to_str().unwrap()).unwrap();
+    source.save_with_options(&restricted, options).unwrap();
+    let (code, output, errors) = ringus(&["unlock", &restricted, "--password-stdin"], "");
+    assert_eq!((code, errors.as_str()), (0, ""));
+    let pdf = PdfDocument::open(output.trim()).unwrap();
+    assert!(!pdf.needs_password().unwrap() && pdf.permissions().is_all());
+    // In a chain, the first line is the new password of protect.
+    let (code, output, errors) = ringus(
+        &[
+            "-c",
+            "unlock",
+            "protect",
+            "-f",
+            &restricted,
+            "--password-stdin",
+        ],
+        "9012\n",
+    );
+    assert_eq!((code, errors.as_str()), (0, ""));
+    let mut pdf = PdfDocument::open(output.trim()).unwrap();
+    assert!(pdf.needs_password().unwrap() && pdf.authenticate("9012").unwrap());
     let (code, output, _) = ringus(
         &["-c", "compress", "clean", "-f", &locked, "--password-stdin"],
         "1234\n",

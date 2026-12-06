@@ -385,6 +385,31 @@ test("a locked file with restrictions: merge fails, the files stay, and the next
   await axe();
 });
 
+test("unlock of a file with restrictions that opens without a password asks for no password; a locked file still does", async ({ page, axe }) => {
+  await page.goto("/");
+  await choose(page, "restringido.pdf");
+  await page.getByRole("button", { name: "Desbloquear PDF", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Desbloquear PDF" })).toBeVisible();
+  await expect(page.locator("form input")).toHaveCount(0);
+  await axe();
+  await page.locator("form .cta").click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+  await expect(page.getByText("restringido-unlock.pdf")).toBeVisible();
+  await expect(page.locator("dialog.password")).toHaveCount(0);
+  // A ring that starts with unlock: a field only for a locked file.
+  await page.evaluate(() => localStorage.setItem("rings", JSON.stringify([{ id: "r1", name: "Libre", command: "libre", steps: [{ tool: "unlock", options: {} }, { tool: "compress", options: {} }] }])));
+  await page.goto("/");
+  await choose(page, "restringido.pdf");
+  await page.getByRole("button", { name: "Libre" }).click();
+  await expect(page.getByRole("heading", { name: "Libre" })).toBeVisible();
+  await expect(page.locator("form input[type=password]")).toHaveCount(0);
+  await page.goto("/");
+  await choose(page, "protegido.pdf");
+  await page.getByRole("button", { name: "Libre" }).click();
+  await expect(page.getByLabel("Contraseña de protegido.pdf")).toBeVisible();
+  await axe();
+});
+
 test("a file without copies: PDF to image says that it converts it anyway, also in a ring and in the mini window", async ({ page, axe }) => {
   const notice = page.getByText("Un archivo no permite copiar. Ringus lo convierte igual.");
   await page.goto("/");

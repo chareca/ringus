@@ -278,7 +278,7 @@ fn groups(text: &str, count: usize) -> Result<Vec<Vec<Page>>> {
 
 /// merge, protect and restrict write a new encryption, so the owner password of the input does not stay.
 /// An input with restrictions would keep them with an owner password that nobody knows: the user must
-/// unlock it first (with the open password or the owner password; unlock removes the restrictions).
+/// unlock it first (unlock removes the restrictions).
 fn refuse_restrictions(pdf: &PdfDocument) -> Result<()> {
     if pdf.permissions().is_all() {
         Ok(())
@@ -333,7 +333,8 @@ fn encrypt(
     for random in [&mut key[..], &mut owner, &mut id] {
         getrandom::fill(random).map_err(|_| Failure::new(ErrorCode::Internal, "random"))?;
     }
-    // The owner password removes the restrictions. If the user did not select it, nobody knows it.
+    // Other PDF programs ask for the owner password to change the restrictions. If the user did not select it,
+    // nobody knows it.
     let owner = format!("{:032x}", u128::from_ne_bytes(owner));
     let owner = owner_password.unwrap_or(if permissions.is_all() {
         password
@@ -685,14 +686,10 @@ impl Run<'_> {
             pdf = self.rewrite_content(&mut pdf, job.password.as_deref().filter(|_| locked))?;
         }
         if job.tool == "unlock" && !locked {
-            // A file with restrictions: the password is the owner password, which removes them.
+            // A file with restrictions that opens without a password: unlock needs no password (a decision of
+            // the user), and it ignores a password of the job. The result has no encryption.
             if pdf.permissions().is_all() {
                 return Err(ErrorCode::UnsupportedFile.into());
-            }
-            let owner = job.password.as_deref().ok_or(ErrorCode::PasswordRequired)?;
-            // An empty password opens the file as a user, with the restrictions.
-            if !pdf.authenticate(owner)? || !pdf.permissions().is_all() {
-                return Err(ErrorCode::WrongPassword.into());
             }
         } else if need.is_some_and(|need| need != locked) {
             return Err(ErrorCode::UnsupportedFile.into());

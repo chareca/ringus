@@ -142,8 +142,8 @@ export type ErrorCode =
  * merge Q (2 or more files; PDF files and images together are permitted; not for files with restrictions)
  * split Q: mode(each,ranges) pages | remove: pages* | extract: pages* | organize: pages*   (these 3: exactly 1 file)
  * rotate: angle(90,180,270) pages | compress Q: level(medium,low,high) | repair Q
- * protect: new_password* (not for locked files or files with restrictions) | unlock (locked files, and files with restrictions: then `password` is the owner password).
- *   unlock removes the password and also the restrictions, with the open password or with the owner password.
+ * protect: new_password* (not for locked files or files with restrictions) | unlock (locked files: `password` is the open password or the owner password; files with restrictions that open without a password: no password).
+ *   unlock removes the password and also the restrictions.
  * image_to_pdf Q: size(fit,a4) margin(none,small,large) | pdf_to_image Q: mode(pages,images) dpi(150,300)
  * to_markdown Q (PDF files and documents). It uses Microsoft markitdown. Error "missing_program": the installation does not include it.
  * Version 0.2 (family "security"):
@@ -182,7 +182,7 @@ export type ErrorCode =
  *   only when content follows; the structure tree then points to a missing MCID. Tags with content stay.
  *   One object under more than 256 different names stops the job (unsupported_file), also in a valid file.
  *   Forms in forms can make the filter run very long; the time limit of the job then stops it.
- * restrict: print(no,yes) copy(no,yes) edit(no,yes) owner_password* (not for locked files or files with restrictions). The file opens without a password. unlock with the owner password removes the restrictions.
+ * restrict: print(no,yes) copy(no,yes) edit(no,yes) owner_password* (not for locked files or files with restrictions). The file opens without a password. unlock removes the restrictions (no password).
  *   merge, protect and restrict write a new encryption, so the owner password of an input does not stay. They refuse a
  *   file with restrictions (error "restricted"), also a locked file with restrictions, which inspect cannot
  *   examine without its password. inspect does not offer them for a file that it knows has restrictions: unlock

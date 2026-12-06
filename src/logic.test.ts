@@ -119,6 +119,11 @@ test("the mock: a file with restrictions, as in tools.rs (NEW_ENCRYPTION)", asyn
   await expect(mock.run(job("compress", ["merge"]), () => {})).rejects.toBe("restricted");
   // The password comes first, as in the worker.
   await expect(mock.run({ ...job("merge"), password: undefined }, () => {})).rejects.toBe("password_required");
+  // unlock frees a file with restrictions that opens without a password, without a password. A locked file needs it.
+  const unlock = (inputs: string[], password?: string) => mock.run({ id: "u", tool: "unlock", inputs, options: {}, password }, () => {});
+  await expect(unlock(["/restringido.pdf"])).resolves.toHaveLength(1);
+  await expect(unlock(["/nocopia.pdf"], "otra")).resolves.toHaveLength(1);
+  await expect(unlock(["/protegido-restringido.pdf"])).rejects.toBe("password_required");
   await expect(mock.run({ ...job("unlock", ["merge"]), inputs: ["/protegido-restringido.pdf", "/protegido.pdf"] }, () => {})).resolves.toHaveLength(1);
 });
 

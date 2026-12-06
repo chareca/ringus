@@ -237,18 +237,18 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
         output_dir: args.folder.clone(),
         then: (!steps.is_empty()).then_some(steps),
     };
-    // stdin gives the password of the input first, if the first tool is unlock or an input is locked.
-    // Then each step with a password option gets one line, in the sequence of the steps.
-    if args.password_stdin {
-        let locked = || {
-            jobs.inspect(args.files.clone())
-                .map(|found| found.files.iter().any(|file| file.locked))
-        };
-        if job.tool == "unlock" || locked()? {
-            job.password = Some(password(args, "")?);
-        }
+    // stdin gives the password of the input first, only if an input is locked (unlock of a file with
+    // restrictions needs no password). Then each step with a password option gets one line, in the
+    // sequence of the steps.
+    if args.password_stdin
+        && jobs
+            .inspect(args.files.clone())?
+            .files
+            .iter()
+            .any(|file| file.locked)
+    {
+        job.password = Some(password(args, "")?);
     }
-    let mut asked = job.password.is_some();
     let then = job
         .then
         .iter_mut()
@@ -270,12 +270,7 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
                 option.id.into(),
                 new_password(question, ask, args.password_stdin)?,
             );
-            asked = true;
         }
-    }
-    // A single tool keeps the earlier rule: --password-stdin gives the password of the input.
-    if args.password_stdin && !asked && job.then.is_none() && args.command != "ring" {
-        job.password = Some(password(args, "")?);
     }
     // pdf_to_image ignores the restriction "no copy". The user gets a note (not in JSON: stderr has the error).
     if job.tools().contains(&"pdf_to_image") && job.tool != "unlock" && !args.json {
@@ -471,8 +466,8 @@ Options:
   -o <folder>         the folder for the new files (default: the folder of the first file)
   --json              write the result as JSON
   --password-stdin    read the passwords from stdin, one on each line: the password of the input first
-                      (if the first tool is unlock or a file is locked), then the new password of each
-                      step that has one, in the order of the steps
+                      (only if a file is locked), then the new password of each step that has one,
+                      in the order of the steps
   -h, --help          show this text
 
 Tools:
