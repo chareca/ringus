@@ -9,6 +9,7 @@
     "allow-cancel",
     "allow-set-busy",
     "allow-open-main",
+    "allow-list-rings",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "core:window:allow-start-dragging",

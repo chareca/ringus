@@ -26,9 +26,11 @@ use mupdf::{
 use serde_json::{Value, json};
 
 use crate::{
+    clean,
     copy::Source,
+    inline,
     jobs::{Reply, Request},
-    tools::{self, ErrorCode, Failure, Job, Kind, Page, Progress, parse_pages},
+    tools::{self, ErrorCode, Failure, Job, Kind, Notice, Page, Progress, parse_pages},
 };
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -88,6 +90,18 @@ fn stop_with_app() {
     std::process::exit(1);
 }
 
+/// The limit of the decoded data of the inline images of one file. The tests can make it smaller.
+fn inline_budget() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(budget) = env::var("RINGUS_INLINE_BUDGET")
+        .ok()
+        .and_then(|budget| budget.parse().ok())
+    {
+        return budget;
+    }
+    inline::MAX_INLINE_BYTES
+}
+
 /// Microsoft markitdown, from the resources of the app. An old one from PATH can have security errors.
 fn markitdown() -> Option<PathBuf> {
     // Only for the tests. A release build does not have it.
@@ -119,17 +133,27 @@ fn answer(request: Request) -> Result<Value> {
                 job: &job,
                 folder,
                 names: Vec::new(),
+                noticed: false,
             };
             run.all()?;
             json!(run.names)
         }
         Request::Locked { paths } => {
-            let locked =
-                |path: &String| PdfDocument::open(path).and_then(|pdf| pdf.needs_password());
+            // Locked, restricted (it opens without a password, but it has restrictions), and no copy.
+            let state = |path: &String| {
+                let pdf = PdfDocument::open(path)?;
+                let locked = pdf.needs_password()?;
+                let permissions = pdf.permissions();
+                Ok::<_, mupdf::Error>((
+                    locked,
+                    !locked && !permissions.is_all(),
+                    !locked && !permissions.contains(Permission::COPY),
+                ))
+            };
             json!(
                 paths
                     .iter()
-                    .map(|path| locked(path).unwrap_or(false))
+                    .map(|path| state(path).unwrap_or((false, false, false)))
                     .collect::<Vec<_>>()
             )
         }
@@ -141,11 +165,19 @@ fn answer(request: Request) -> Result<Value> {
             page,
             password,
         } => {
-            let (pdf, _) = open(&path, password.as_deref())?;
-            if !(1..=count(&pdf)?).contains(&page) {
+            // MuPDF shows an image as a document with one page, with the orientation of the photo.
+            let (image, pdf);
+            let document: &Document = if tools::kind(Path::new(&path)) == Kind::Image {
+                image = Document::open(&path).map_err(damaged)?;
+                &image
+            } else {
+                pdf = open(&path, password.as_deref())?.0;
+                &pdf
+            };
+            if !(1..=count(document)?).contains(&page) {
                 return Err(ErrorCode::InvalidOption.into());
             }
-            let page = pdf.load_page(page as i32 - 1)?;
+            let page = document.load_page(page as i32 - 1)?;
             let mut png = Vec::new();
             draw(&page, 240.0 / page.bounds()?.width())?.write_to(&mut png, ImageFormat::PNG)?;
             json!(png)
@@ -245,6 +277,20 @@ fn groups(text: &str, count: usize) -> Result<Vec<Vec<Page>>> {
         .ok_or(ErrorCode::InvalidOption.into())
 }
 
+/// merge, protect and restrict write a new encryption, so the owner password of the input does not stay.
+/// An input with restrictions would keep them with an owner password that nobody knows: the user must
+/// unlock it first (unlock removes the restrictions).
+fn refuse_restrictions(pdf: &PdfDocument) -> Result<()> {
+    if pdf.permissions().is_all() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            ErrorCode::Restricted,
+            "restrictions of the input",
+        ))
+    }
+}
+
 /// An empty PDF with the passwords and the restrictions of the input, if it has them.
 fn empty(pdf: &PdfDocument, path: &str, password: Option<&str>) -> Result<Option<Vec<u8>>> {
     if pdf.trailer()?.get_dict("Encrypt")?.is_none() {
@@ -266,8 +312,15 @@ fn empty(pdf: &PdfDocument, path: &str, password: Option<&str>) -> Result<Option
 }
 
 /// Encrypts a PDF with a new key. MuPDF before 1.28.5 makes weak keys, so lopdf does it.
+/// Without an owner password, the owner password is the password, or a random one if there are restrictions.
 /// ponytail: this needs approximately 4 times the size of the file in memory. MuPDF 1.28.5 does not need it.
-fn encrypt(plain: Vec<u8>, path: &str, password: &str, permissions: Permission) -> Result<()> {
+fn encrypt(
+    plain: Vec<u8>,
+    path: &str,
+    password: &str,
+    owner_password: Option<&str>,
+    permissions: Permission,
+) -> Result<()> {
     let failed = |_| Failure::new(ErrorCode::Internal, "encryption");
     // Strict: an object that lopdf cannot read is an error. If not, the new file does not have it.
     let options = LoadOptions {
@@ -281,8 +334,14 @@ fn encrypt(plain: Vec<u8>, path: &str, password: &str, permissions: Permission) 
     for random in [&mut key[..], &mut owner, &mut id] {
         getrandom::fill(random).map_err(|_| Failure::new(ErrorCode::Internal, "random"))?;
     }
-    // The owner password removes the restrictions. If there are some, nobody knows it.
+    // Other PDF programs ask for the owner password to change the restrictions. If the user did not select it,
+    // nobody knows it.
     let owner = format!("{:032x}", u128::from_ne_bytes(owner));
+    let owner = owner_password.unwrap_or(if permissions.is_all() {
+        password
+    } else {
+        &owner
+    });
     let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
     let state = EncryptionState::try_from(EncryptionVersion::V5 {
         encrypt_metadata: true,
@@ -290,11 +349,7 @@ fn encrypt(plain: Vec<u8>, path: &str, password: &str, permissions: Permission) 
         file_encryption_key: &key,
         stream_filter: b"StdCF".to_vec(),
         string_filter: b"StdCF".to_vec(),
-        owner_password: if permissions.is_all() {
-            password
-        } else {
-            &owner
-        },
+        owner_password: owner,
         user_password: password,
         permissions: Permissions::from_bits_truncate(permissions.bits().into()),
     })
@@ -452,6 +507,8 @@ struct Run<'a> {
     job: &'a Job,
     folder: PathBuf,
     names: Vec<String>,
+    /// The job sent its notice (one time for each job).
+    noticed: bool,
 }
 
 impl Run<'_> {
@@ -473,22 +530,29 @@ impl Run<'_> {
 
     /// `part` goes from 0 to 1 in each input.
     fn step(&self, input: usize, part: f32) {
+        self.progress(input, part, None);
+    }
+
+    fn progress(&self, input: usize, part: f32, notice: Option<Notice>) {
         let done = ((input as f32 + part) * 100.0) as usize;
         send(&Reply::Progress(Progress {
             done,
             total: self.job.inputs.len() * 100,
+            notice,
         }));
     }
 
     /// Saves the PDF and opens it again to examine it. Keep: the passwords and the restrictions of the input stay.
-    /// A new encryption gets `permissions`.
+    /// A new encryption gets `permissions` and `owner`.
+    /// ponytail: MuPDF does not decrypt a stream with the Identity crypt filter, and encrypts it again at each
+    /// save, so the tools other than clean can damage such a stream (known before; clean refuses these files).
     fn save(
         &self,
         pdf: &PdfDocument,
         path: &str,
         encryption: Encryption,
         password: Option<&str>,
-        permissions: Permission,
+        (permissions, owner): (Permission, Option<&str>),
     ) -> Result<()> {
         let mut options = PdfWriteOptions::default();
         // Level 2 removes the objects that the file does not use. Higher levels are very slow in large files.
@@ -503,18 +567,30 @@ impl Run<'_> {
             if plain.len() > 500_000_000 {
                 return Err(ErrorCode::FileTooLarge.into());
             }
-            encrypt(plain, path, password.unwrap_or_default(), permissions)?;
+            encrypt(
+                plain,
+                path,
+                password.unwrap_or_default(),
+                owner,
+                permissions,
+            )?;
         } else {
             options.set_encryption(encryption);
             pdf.save_with_options(path, options)?;
         }
-        let (result, locked) = open(path, password).map_err(|error| match error.code {
-            // MuPDF and lopdf do not write the characters of this password in the same way.
-            ErrorCode::WrongPassword => Failure::new(ErrorCode::InvalidOption, "password"),
+        // MuPDF and lopdf do not write the characters of some passwords in the same way.
+        let different = || Failure::new(ErrorCode::InvalidOption, "password");
+        let (mut result, locked) = open(path, password).map_err(|error| match error.code {
+            ErrorCode::WrongPassword => different(),
             _ => error,
         })?;
         if count(&result)? != pages || locked != password.is_some() {
             return Err(Failure::new(ErrorCode::Internal, "check of the result"));
+        }
+        if let Some(owner) = owner
+            && !result.authenticate(owner)?
+        {
+            return Err(different());
         }
         Ok(())
     }
@@ -559,7 +635,6 @@ impl Run<'_> {
     fn merge(&mut self) -> Result<()> {
         let mut result = PdfDocument::new();
         let mut protected = false;
-        let mut permissions = Permission::all();
         let mut outlines = Vec::new();
         let images = self.folder.join("image").to_string_lossy().into_owned();
         for (index, input) in self.job.inputs.iter().enumerate() {
@@ -571,7 +646,7 @@ impl Run<'_> {
                 open_to_change(input, self.job.password.as_deref())?
             };
             protected |= locked;
-            permissions &= pdf.permissions();
+            refuse_restrictions(&pdf)?;
             let pages = groups("", count(&pdf)?)?.concat();
             let mut source = Source::new(pdf)?;
             outlines.extend(source.copy(&mut result, &pages)?);
@@ -581,16 +656,25 @@ impl Run<'_> {
         set_outlines(&mut result, &outlines)?;
         let target = self.create(&self.job.inputs[0], None, "pdf")?;
         let password = self.job.password.as_deref().filter(|_| protected);
-        let encryption = if protected || !permissions.is_all() {
+        let encryption = if protected {
             Encryption::Aes256
         } else {
             Encryption::None
         };
-        self.save(&result, &target, encryption, password, permissions)
+        self.save(
+            &result,
+            &target,
+            encryption,
+            password,
+            (Permission::all(), None),
+        )
     }
 
     fn one(&mut self, index: usize, input: &str) -> Result<()> {
         let job = self.job;
+        if tools::kind(Path::new(input)) == Kind::Image && job.tool == "clean" {
+            return self.clean_image(input);
+        }
         if tools::kind(Path::new(input)) == Kind::Document {
             // There are no pages before the conversion. 100 KB of an Office file are as slow as a page, or faster.
             ask_more_time(fs::metadata(input)?.len() as usize / 100_000);
@@ -604,13 +688,26 @@ impl Run<'_> {
                 }
                 _ => error,
             })?;
-        if need.is_some_and(|need| need != locked) {
+        if job.tool == "clean" {
+            // The rewrite of a large file gives no progress.
+            ask_more_time(count(&pdf)?);
+            pdf = self.rewrite_content(&mut pdf, job.password.as_deref().filter(|_| locked))?;
+        }
+        if job.tool == "unlock" && !locked {
+            // A file with restrictions that opens without a password: unlock needs no password (a decision of
+            // the user), and it ignores a password of the job. The result has no encryption.
+            if pdf.permissions().is_all() {
+                return Err(ErrorCode::UnsupportedFile.into());
+            }
+        } else if need.is_some_and(|need| need != locked) {
             return Err(ErrorCode::UnsupportedFile.into());
         }
         let total = count(&pdf)?;
         ask_more_time(total);
         let mut encryption = Encryption::Keep;
         let mut password = job.password.as_deref().filter(|_| locked);
+        let mut owner = None;
+        let mut permissions = pdf.permissions();
         let pages = job.option("pages");
 
         match job.tool.as_str() {
@@ -655,11 +752,19 @@ impl Run<'_> {
                     set_outlines(&mut pdf, &outlines)?;
                     let number = (job.tool == "split").then_some(part + 1);
                     let target = self.create(input, number, "pdf")?;
-                    self.save(&pdf, &target, encryption, password, pdf.permissions())?;
+                    let permissions = (pdf.permissions(), None);
+                    self.save(&pdf, &target, encryption, password, permissions)?;
                 }
                 return Ok(());
             }
-            "pdf_to_image" => return self.images(index, input, &pdf),
+            "pdf_to_image" => {
+                // Also a locked file, which inspect cannot examine. After unlock, the file has all permissions.
+                if !permissions.contains(Permission::COPY) && !self.noticed {
+                    self.noticed = true;
+                    self.progress(index, 0.0, Some(Notice::NoCopy));
+                }
+                return self.images(index, input, &pdf);
+            }
             "to_markdown" => return self.markdown(input),
             "rotate" => {
                 let angle: i32 = job
@@ -681,17 +786,161 @@ impl Run<'_> {
                 pdf.rewrite_images(dpi + dpi / 5, dpi, quality)?;
             }
             "protect" => {
+                refuse_restrictions(&pdf)?;
                 (encryption, password) = (Encryption::Aes256, Some(job.option("new_password")))
             }
+            "restrict" => {
+                refuse_restrictions(&pdf)?;
+                let yes = |id| job.option(id) == "yes";
+                permissions = Permission::ACCESSIBILITY;
+                for (id, allows) in [
+                    ("print", Permission::PRINT | Permission::PRINT_HQ),
+                    ("copy", Permission::COPY),
+                    (
+                        "edit",
+                        Permission::MODIFY
+                            | Permission::ANNOTATE
+                            | Permission::FORM
+                            | Permission::ASSEMBLE,
+                    ),
+                ] {
+                    if yes(id) {
+                        permissions |= allows;
+                    }
+                }
+                (encryption, owner) = (Encryption::Aes256, Some(job.option("owner_password")));
+            }
             "unlock" => (encryption, password) = (Encryption::None, None),
+            "clean" => {
+                let encrypted = pdf.trailer()?.get_dict("Encrypt")?.is_some();
+                clean::pdf(&mut pdf, encrypted)?;
+            }
             _ => {} // repair: MuPDF repairs the file when it opens it.
         }
         let target = self.create(input, None, "pdf")?;
-        self.save(&pdf, &target, encryption, password, pdf.permissions())?;
+        self.save(&pdf, &target, encryption, password, (permissions, owner))?;
+        if job.tool == "clean" {
+            // MuPDF read the rewritten file lazily until the save. ponytail: a failed delete is not logged;
+            // the job folder goes at the end of the job.
+            drop(pdf);
+            for name in ["content.pdf", "streams.pdf"] {
+                let _ = fs::remove_file(self.folder.join(name));
+            }
+            // The last check reads the file that the user gets, without the roles of the streams.
+            let checked = (|| {
+                let (result, _) = open(&target, password)?;
+                ask_more_time(count(&result)?);
+                let decode = clean::streams_to_check(&result)?;
+                drop(result);
+                inline::check_decoded(&target, password, &decode)
+            })();
+            if let Err(failure) = checked {
+                let _ = fs::remove_file(&target);
+                return Err(failure);
+            }
+        }
         if job.tool == "compress" && fs::metadata(&target)?.len() >= fs::metadata(input)?.len() {
             // fs::copy also copies the permissions.
             io::copy(&mut fs::File::open(input)?, &mut fs::File::create(&target)?)?;
         }
+        Ok(())
+    }
+
+    /// MuPDF writes all the content streams again, with new data for each inline image: first the pages with
+    /// their comments and fields, then each other stream that has a content role or no known role.
+    /// The encryption and the restrictions must stay, also of a file without a password.
+    fn rewrite_content(
+        &self,
+        pdf: &mut PdfDocument,
+        password: Option<&str>,
+    ) -> Result<PdfDocument> {
+        let path = |name: &str| self.folder.join(name).to_string_lossy().into_owned();
+        let (pages, streams) = (path("content.pdf"), path("streams.pdf"));
+        let encryption = |pdf: &PdfDocument| -> Result<(bool, u32)> {
+            Ok((
+                pdf.trailer()?.get_dict("Encrypt")?.is_some(),
+                pdf.permissions().bits(),
+            ))
+        };
+        let before = encryption(pdf)?;
+        if clean::has_crypt_filter(pdf)? {
+            return Err(Failure::new(
+                ErrorCode::UnsupportedFile,
+                "content (crypt filter)",
+            ));
+        }
+        // The callback of MuPDF names each inline image "<inline>". An XObject with this name would look the same.
+        if clean::has_inline_name(pdf)? {
+            return Err(Failure::new(
+                ErrorCode::UnsupportedFile,
+                "inline image name",
+            ));
+        }
+        // The first pass reads a copy of the document that open_to_change loaded fully, not the input:
+        // a repair during the first pass could drop its own work (pdf_forget_xref in pdf-repair.c).
+        // An appearance without /Resources gets the resources that a viewer uses for it, so the filter keeps
+        // its fonts and images. A stream that places with different resources share gets one copy for each.
+        // The input file does not change: this is the loaded copy.
+        clean::give_resources(pdf)?;
+        let loaded = path("loaded.pdf");
+        let mut options = PdfWriteOptions::default();
+        options.set_encryption(Encryption::Keep);
+        pdf.save_with_options(&loaded, options)?;
+        let budget = inline_budget();
+        let budget = inline::rewrite(&loaded, password, &pages, budget)?;
+        let _ = fs::remove_file(&loaded);
+        let mut result = open_to_change(&pages, password)?.0;
+        // The second pass always runs: a file with pages has content streams. It writes all of them again,
+        // also those of the first pass. A page content and a Type 3 letter get the resources of their owner,
+        // so the filter keeps their images and graphics states. Readers use the resources of the owner.
+        let others = clean::content_streams(&result)?;
+        for (number, resources) in &others.letters {
+            let mut letter = result.new_indirect(*number, 0)?;
+            if letter.get_dict("Resources")?.is_none() {
+                letter.dict_put("Resources", resources.clone())?;
+            }
+        }
+        let source = path("letters.pdf");
+        let mut options = PdfWriteOptions::default();
+        options.set_encryption(Encryption::Keep);
+        result.save_with_options(&source, options)?;
+        inline::rewrite_streams(&source, password, &others.streams, &streams, budget)?;
+        // MuPDF reads a file lazily: the old document goes before its file.
+        result = open_to_change(&streams, password)?.0;
+        // ponytail: a failed delete is not logged; the job folder goes at the end of the job.
+        let _ = fs::remove_file(&pages);
+        let _ = fs::remove_file(&source);
+        if encryption(&result)? != before {
+            return Err(Failure::new(ErrorCode::Internal, "content (encryption)"));
+        }
+        Ok(result)
+    }
+
+    /// Only clean accepts images. A new encoding is not necessary: the pixels stay the same.
+    fn clean_image(&mut self, input: &str) -> Result<()> {
+        // The worker keeps the image and its copy in memory.
+        if fs::metadata(input)?.len() > 200 << 20 {
+            return Err(ErrorCode::FileTooLarge.into());
+        }
+        let data = fs::read(input)?;
+        let (clean, extension) = if data.starts_with(b"\xFF\xD8") {
+            (clean::jpeg(&data), "jpg")
+        } else if data.starts_with(b"\x89PNG") {
+            (clean::png(&data), "png")
+        } else {
+            // GIF, TIFF and BMP: not yet.
+            return Err(Failure::new(ErrorCode::UnsupportedFile, "image type"));
+        };
+        drop(data);
+        let clean = clean.ok_or_else(|| Failure::new(ErrorCode::DamagedFile, "image structure"))?;
+        let target = self.create(input, None, extension)?;
+        fs::write(&target, clean)?;
+        // MuPDF must decode all the pixels of the result. If not, the cleaned file is damaged.
+        let image = Image::from_file(&target).map_err(damaged)?;
+        if image.width() as f32 * image.height() as f32 > MAX_PIXELS {
+            return Err(ErrorCode::FileTooLarge.into());
+        }
+        image.to_pixmap().map_err(damaged)?;
         Ok(())
     }
 

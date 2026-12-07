@@ -9,13 +9,13 @@ use std::{
 use ringus::{
     cli,
     jobs::Jobs,
-    tools::{self, ErrorCode, Inspection, Job, Progress, TOOLS, Tool},
-    windows::{Handoff, Windows},
+    tools::{self, ErrorCode, Inspection, Job, Progress, Ring, TOOLS, Tool},
+    windows::{Handoff, Screen, Windows, mini_position},
     worker,
 };
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, Rect, RunEvent, State, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, Manager, PhysicalPosition, Rect, RunEvent, State,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     ipc::{Channel, Response},
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -68,7 +68,11 @@ fn main() -> ExitCode {
             preview,
             open_main,
             set_busy,
-            take_handoff
+            take_handoff,
+            next_tools,
+            list_rings,
+            save_ring,
+            delete_ring
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -210,30 +214,71 @@ fn toggle_mini(app: &AppHandle, icon: Option<Rect>) -> tauri::Result<()> {
         .visible(false)
         .build()?;
     if let Some(icon) = icon {
-        let icon_position = icon.position.to_physical::<f64>(1.0);
-        let icon_size = icon.size.to_physical::<f64>(1.0);
-        let center = icon_position.x + icon_size.width / 2.0;
-        if let Some(monitor) = app.monitor_from_point(center, icon_position.y)? {
-            // The new window can be on a different monitor, so calculate its size for this one.
-            let (width, height) = (
-                360.0 * monitor.scale_factor(),
-                440.0 * monitor.scale_factor(),
-            );
-            let area = monitor.work_area();
-            let (left, top) = (area.position.x as f64, area.position.y as f64);
-            let (right, bottom) = (left + area.size.width as f64, top + area.size.height as f64);
-            // The icon is at the top on macOS, and usually at the bottom on Windows.
-            let y = if icon_position.y < (top + bottom) / 2.0 {
-                top
-            } else {
-                bottom - height
-            };
-            let x = (center - width / 2.0).min(right - width).max(left);
-            window.set_position(PhysicalPosition::new(x, y))?;
-        }
+        place_mini(app, &window, icon)?;
     }
     window.show()?;
     window.set_focus()
+}
+
+/// Puts the mini window at the icon. The rect of the icon is physical (tray-icon). macOS needs points: see mini_position.
+fn place_mini(app: &AppHandle, window: &WebviewWindow, icon: Rect) -> tauri::Result<()> {
+    let points = cfg!(target_os = "macos");
+    let (position, size) = (
+        icon.position.to_physical::<f64>(1.0),
+        icon.size.to_physical::<f64>(1.0),
+    );
+    let icon = [position.x, position.y, size.width, size.height];
+    // On macOS the cursor position is points multiplied by the scale of the primary screen.
+    let cursor = app.cursor_position().map(|cursor| (cursor.x, cursor.y));
+    let mut pointer = cursor.unwrap_or((icon[0] + icon[2] / 2.0, icon[1] + icon[3] / 2.0));
+    if points {
+        let scale = app
+            .primary_monitor()?
+            .map_or(1.0, |monitor| monitor.scale_factor());
+        pointer = (pointer.0 / scale, pointer.1 / scale);
+    }
+    let screens: Vec<_> = app
+        .available_monitors()?
+        .iter()
+        .map(|monitor| {
+            let (position, size, work) = (monitor.position(), monitor.size(), monitor.work_area());
+            Screen {
+                monitor: [
+                    position.x.into(),
+                    position.y.into(),
+                    size.width.into(),
+                    size.height.into(),
+                ],
+                work: [
+                    work.position.x.into(),
+                    work.position.y.into(),
+                    work.size.width.into(),
+                    work.size.height.into(),
+                ],
+                scale: monitor.scale_factor(),
+            }
+        })
+        .collect();
+    let place = mini_position(icon, pointer, &screens, (360.0, 440.0), points);
+    match place {
+        Some((x, y)) if points => window.set_position(LogicalPosition::new(x, y)),
+        Some((x, y)) => window.set_position(PhysicalPosition::new(x, y)),
+        // The user has not confirmed the position on all the systems yet. Without a position, the log shows why.
+        None => {
+            let screens: Vec<_> = screens
+                .iter()
+                .map(|screen| [&screen.monitor[..], &screen.work[..], &[screen.scale]].concat())
+                .collect();
+            let details = serde_json::json!({
+                "icon": icon,
+                "pointer": [pointer.0, pointer.1],
+                "screens": screens,
+                "points": points,
+            });
+            app.state::<Jobs>().log_details("mini_position", details);
+            Ok(())
+        }
+    }
 }
 
 fn show_main(app: &AppHandle) -> tauri::Result<()> {
@@ -331,6 +376,12 @@ async fn open_main(app: AppHandle, handoff: Handoff) -> Result<(), ErrorCode> {
     {
         return Err(ErrorCode::InvalidOption);
     }
+    if let Some(ring) = handoff.ring.clone() {
+        let rings = blocking(app.clone(), |jobs| jobs.list_rings()).await?;
+        if handoff.tool.is_some() || !rings.iter().any(|saved| saved.id == ring) {
+            return Err(ErrorCode::InvalidOption);
+        }
+    }
     {
         let waiting = app.state::<Waiting>();
         let mut waiting = waiting.lock().unwrap();
@@ -353,4 +404,28 @@ async fn set_busy(window: WebviewWindow, busy: bool, failed: bool) -> Result<(),
 #[tauri::command]
 fn take_handoff(waiting: State<Waiting>) -> Option<Handoff> {
     waiting.lock().unwrap().take()
+}
+
+#[tauri::command]
+async fn next_tools(
+    app: AppHandle,
+    paths: Vec<String>,
+    steps: Vec<String>,
+) -> Result<Vec<&'static str>, ErrorCode> {
+    blocking(app, |jobs| jobs.next_tools(paths, steps)).await
+}
+
+#[tauri::command]
+async fn list_rings(app: AppHandle) -> Result<Vec<Ring>, ErrorCode> {
+    blocking(app, |jobs| jobs.list_rings()).await
+}
+
+#[tauri::command]
+async fn save_ring(app: AppHandle, ring: Ring) -> Result<Ring, ErrorCode> {
+    blocking(app, |jobs| jobs.save_ring(ring)).await
+}
+
+#[tauri::command]
+async fn delete_ring(app: AppHandle, id: String) -> Result<(), ErrorCode> {
+    blocking(app, move |jobs| jobs.delete_ring(&id)).await
 }

@@ -3286,14 +3286,17 @@ dependencies = [
  "getrandom 0.4.3",
  "lopdf",
  "mupdf",
+ "mupdf-sys",
  "serde",
  "serde_json",
+ "stringprep",
  "sys-locale",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "unicode-normalization",
 ]
 
 [[package]]

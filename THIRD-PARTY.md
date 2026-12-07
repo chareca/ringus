@@ -9,7 +9,7 @@ The JPEG code is based in part on the work of the Independent JPEG Group.
 
 The scanners do not see MuPDF (a Git commit) and Python (an archive). The maintainer of this repository must follow their security releases:
 
-- MuPDF: <https://mupdf.com/releases> and <https://github.com/messense/mupdf-rs>. Change `rev` in `src-tauri/Cargo.toml`.
+- MuPDF: <https://mupdf.com/releases> and <https://github.com/messense/mupdf-rs>. Change `rev` in `src-tauri/Cargo.toml`. The `rev` of `mupdf` and of `mupdf-sys` must be the same. `MUPDF_VERSION` in `src-tauri/src/inline.rs` must equal `FZ_VERSION` of that commit (`mupdf-sys/mupdf/include/mupdf/fitz/version.h`): the bindings do not contain `FZ_VERSION`, because `mupdf-sys` removes it in its `build.rs`.
 - Python: <https://github.com/astral-sh/python-build-standalone/releases>. Change `scripts/markitdown/build.sh`.
 
 ## Rust
