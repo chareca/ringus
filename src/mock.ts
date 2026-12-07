@@ -7,7 +7,8 @@
 // The rings stay in the localStorage of the browser, so that the two windows see the same rings.
 import type { Backend } from "./backend";
 import { freeCommand, validCommand } from "./commands";
-import type { ErrorCode, FileInfo, Handoff, Option, Ring, Tool } from "./contract";
+import { normal } from "./rings";
+import type { ErrorCode, FileInfo, Handoff, Option, Ring, Step, Tool } from "./contract";
 
 const choice = (id: string, ...choices: string[]): Option => ({ id, kind: "choice", choices, required: false });
 const pages = (required = false): Option => ({ id: "pages", kind: "pages", required });
@@ -170,6 +171,14 @@ const keep = (list: Ring[]) => localStorage.setItem("rings", JSON.stringify(list
 /** The ring fits the files: each step can follow the steps before it. */
 const fits = (paths: string[], ring: Ring) => ring.steps.every((one, i) => nextTools(paths, ring.steps.slice(0, i).map((s) => s.tool))?.includes(one.tool));
 
+/** Step::same_as of tools.rs: the same tool, and the same value of each option that a ring keeps (not the passwords). A missing option has its default. */
+function same(one: Step, two: Step) {
+  const [a, b] = [normal(one), normal(two)];
+  const value = (step: Step, option: Option) => step.options[option.id] ?? option.choices?.[0] ?? "";
+  const tool = tools.find((item) => item.id === a.tool);
+  return !!tool && a.tool === b.tool && tool.options.filter((option) => option.kind !== "password").every((option) => value(a, option) === value(b, option));
+}
+
 const handoffs = (): Handoff[] => JSON.parse(localStorage.getItem("handoff") ?? "[]");
 
 export const mock: Backend = {
@@ -207,6 +216,12 @@ export const mock: Backend = {
     const options = Object.keys(job.options).length ? [JSON.stringify(job.options)] : [];
     console.info("run", job.tool, job.inputs.map((path) => path.split("/").pop()).join(" "), ...options);
     if (job.inputs[0]!.includes("tarde")) await wait(700);
+    // As check_ring in jobs.rs: a job of a ring has the current steps of the ring. A deleted ring also stops it.
+    if (job.ring !== undefined) {
+      const ring = rings().find((one) => one.id === job.ring);
+      const chain = [{ tool: job.tool, options: job.options }, ...(job.then ?? [])];
+      if (!ring || ring.steps.length !== chain.length || !ring.steps.every((step, i) => same(step, chain[i]!))) return fail("ring_changed");
+    }
     const code = job.inputs.map((path) => check(path, job.password)).find(Boolean);
     if (code && job.tool !== "repair") return fail(code);
     const steps = [{ tool: job.tool, options: job.options }, ...(job.then ?? [])];

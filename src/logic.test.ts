@@ -5,7 +5,7 @@ import en from "./en.json";
 import es from "./es.json";
 import cases from "./command-cases.json";
 import { commandOf, freeCommand, validCommand } from "./commands";
-import type { FileInfo, Ring } from "./contract";
+import type { FileInfo, Ring, Step } from "./contract";
 import { mock, nextTools, tools } from "./mock";
 import { badStep, chain, copyNotice, move, secrets, shown } from "./rings";
 import { arrangement, formatPages, parsePages, togglePage } from "./pages";
@@ -165,6 +165,19 @@ test("the notice of PDF to image: a file without copies, and pdf_to_image after 
   expect(copyNotice([file(true)], ["compress"])).toBe(false);
   // unlock removes the restrictions.
   expect(copyNotice([file(true)], ["unlock", "pdf_to_image"])).toBe(false);
+});
+
+test("the mock: a job of a ring with other steps than the saved ring stops with ring_changed, as check_ring in jobs.rs", async () => {
+  const saved = [{ id: "r", name: "R", command: "r", steps: [{ tool: "compress", options: {} }, { tool: "protect", options: {} }] }];
+  vi.stubGlobal("localStorage", { getItem: () => JSON.stringify(saved), setItem: () => {} });
+  // oxlint-disable-next-line unicorn/no-thenable -- The contract names the field "then". It is a list, not a function.
+  const job = (then: Step[], ring = "r") => mock.run({ id: "j", tool: "compress", inputs: ["/a.pdf"], options: { level: "medium" }, ring, then }, () => {});
+  // The default value counts as the missing option. The password is not compared.
+  await expect(job([{ tool: "protect", options: { new_password: "x" } }])).resolves.toHaveLength(1);
+  await expect(job([{ tool: "protect", options: { new_password: "x" } }, { tool: "rotate", options: {} }])).rejects.toBe("ring_changed");
+  await expect(job([{ tool: "restrict", options: { owner_password: "x" } }])).rejects.toBe("ring_changed");
+  await expect(job([{ tool: "protect", options: { new_password: "x" } }], "deleted")).rejects.toBe("ring_changed");
+  vi.unstubAllGlobals();
 });
 
 test("the mock: the order rules of Rust", () => {

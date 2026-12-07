@@ -384,6 +384,19 @@ let editing: Ring | undefined;
 const ownCommand = new WeakSet<Ring>();
 /** Drafts with a pending save. A step change draws the editor again with an enabled button, so a second click is ignored here. */
 const saving = new WeakSet<Ring>();
+/** The number of the latest inspection of a reload. Only the latest one may change `found`. */
+let reloads = 0;
+/** The number of the latest read of the list of rings. Only the latest one may change `rings`. */
+let listReads = 0;
+const samePaths = (a: string[], b: string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+/**
+ * A deleted ring leaves the lists at once, also when the reload fails. A ring that changed stays: Rust compares the
+ * steps of each ring job with the saved ring (error ring_changed).
+ */
+function dropDeleted(id: string) {
+  rings = rings.filter((one) => one.id !== id);
+  found = { ...found, rings: found.rings.filter((one) => one.id !== id) };
+}
 
 /** from: the ring screen that opened the editor. A new ring has no `from`. */
 function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from ?? { id: "", name: "", command: "", steps: [] })) {
@@ -556,6 +569,9 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
       save,
       from && button(t("ring.delete"), () => void remove(), "secondary")));
 
+  // A step change during a save draws the editor again: the messages go to the elements on the page now.
+  const say = (text: string) => editing === draft && (app.querySelector(".ring-panel > .error")!.textContent = text);
+
   form.onsubmit = async (event) => {
     event.preventDefault();
     problem.textContent = "";
@@ -564,8 +580,6 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     if (saving.has(draft)) return; // A second save of a new ring would make a copy.
     saving.add(draft);
     save.disabled = true;
-    // A step change during the save draws the editor again: the messages go to the elements on the page now.
-    const say = (text: string) => editing === draft && (app.querySelector(".ring-panel > .error")!.textContent = text);
     try {
       const bad = await checkOrder();
       if (bad >= 0) {
@@ -608,24 +622,29 @@ function editorScreen(from: Ring | undefined, draft: Ring = structuredClone(from
     if (!from || !(await confirmDelete(from))) return;
     try {
       await backend.deleteRing(from.id);
-      await reload();
-      if (editing !== draft) return redrawHome(); // The user left this editor during the delete.
-      leave(undefined);
-      notice.textContent = t("ring.deleted", { name: from.name });
     } catch (error) {
-      problem.textContent = t(`error.${toCode(error)}`);
+      return void say(t(`error.${toCode(error)}`));
     }
+    dropDeleted(from.id);
+    // The ring does not exist now: the editor closes also when the reload fails.
+    const failed = await reload().then(() => "", (error: unknown) => t(`error.${toCode(error)}`));
+    if (editing !== draft) return redrawHome(); // The user left this editor during the delete.
+    leave(undefined);
+    notice.textContent = `${t("ring.deleted", { name: from.name })} ${failed}`.trim();
   }
 
   /** The new rings. With files, the rings that fit them change too. */
   async function reload() {
-    rings = await backend.listRings();
+    const turn = ++listReads;
+    const list = await backend.listRings();
+    if (turn !== listReads) return; // A newer reload runs.
+    rings = list;
     const request = files;
     if (!request.length) return;
+    const inspection = ++reloads;
     const result = await backend.inspect(request);
-    // A new order of the same files keeps the result. Other files: the result is late.
-    const same = (list: string[]) => JSON.stringify([...list].sort());
-    if (same(files) === same(request)) found = result;
+    // A newer inspection runs, or other files: the result is late. A new order of the same files keeps it.
+    if (inspection === reloads && samePaths(files, request)) found = result;
   }
 
   const label = t(from ? "ring.title_edit" : "ring.title_new");
@@ -730,6 +749,7 @@ async function run(current: Open, inputs: string[], outputDir?: string) {
     options,
     rest: steps?.rest,
     joins: steps?.joins,
+    ring: isRing(current) ? current.id : undefined,
     outputDir,
     open: withPassword,
     progress(ratio, group) {
@@ -763,6 +783,8 @@ function resultScreen(current: Open, outputs: string[], failures: Failure[], ope
       const folder = await backend.pickFolder();
       if (folder) void run(current, failed, folder);
     } else if (code === "missing_program") await setFiles(failed, undefined);
+    // Inspect the files again: the screen of the ring opens with its new version.
+    else if (code === "ring_changed") await setFiles(failed, current);
     // Unlock removes the restrictions. Only a locked file can have restrictions here: inspect sees them in the other files.
     else if (code === "restricted") {
       const locked = failed.filter((path) => found.files.some((file) => file.path === path && file.locked));

@@ -136,7 +136,7 @@ async function use(tool: Tool, saved?: Ring) {
     show(true, [percent, filesLabel(found.files)], cancel);
     progress(part);
   });
-  const job = start({ tool, files: paths(), options: steps ? steps.first.options : defaults(tool), rest: steps?.rest, joins: steps?.joins, progress });
+  const job = start({ tool, files: paths(), options: steps ? steps.first.options : defaults(tool), rest: steps?.rest, joins: steps?.joins, ring: saved?.id, progress });
   // This window runs a quick tool without a screen before it, so the notice of "no copy" comes with the result.
   const { outputs, failures, noCopy } = await job.done;
   busy = false;
@@ -150,7 +150,10 @@ async function use(tool: Tool, saved?: Ring) {
     show(false, [h("h1", { className: "big" }, t(`done.${title}`)), ...(outputs.length ? [result] : [])],
       ...(outputs.length > 0 && noCopy ? [h("p", { className: "hint" }, t("notice.no_copy"))] : []),
       ...(outputs.length ? [button(t("done.reveal"), () => void backend.reveal(outputs), "cta")] : []),
-      ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), button(t("mini.main"), () => void handoff(target, failures.flatMap((f) => f.files)), "secondary")] : []),
+      ...(failure ? [h("p", { title: failures.flatMap((f) => f.files).map(name).join("\n") }, t(`error.${failure.code}`)), failure.code === "ring_changed"
+        // Inspect only the failed files again: the buttons show the new version of the ring. The files that passed do not run again.
+        ? button(t("next.ring_changed"), () => void inspect(failures.flatMap((f) => f.files)), "secondary")
+        : button(t("mini.main"), () => void handoff(target, failures.flatMap((f) => f.files)), "secondary")] : []),
       button(t(waiting.size ? "handoff.open" : "mini.new"), empty, outputs.length || failure ? "link" : "cta"));
   });
 }

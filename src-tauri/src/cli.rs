@@ -179,6 +179,7 @@ fn absolute(path: &str) -> Result<String, String> {
 
 fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
     let mut steps = args.steps.clone();
+    let mut ring_id = None;
     match args.command.as_str() {
         "tools" => {
             return Ok(if args.json {
@@ -202,7 +203,9 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
             let command = args.ring.as_deref().unwrap_or_default().to_lowercase();
             let mut ring = jobs.list_rings()?.into_iter();
             let ring = ring.find(|ring| ring.command == command);
-            steps = ring.ok_or(ErrorCode::InvalidOption)?.steps;
+            let ring = ring.ok_or(ErrorCode::InvalidOption)?;
+            ring_id = Some(ring.id);
+            steps = ring.steps;
         }
         _ => {}
     }
@@ -236,6 +239,8 @@ fn run(args: &Args, jobs: &Jobs) -> Result<String, ErrorCode> {
         password: None,
         output_dir: args.folder.clone(),
         then: (!steps.is_empty()).then_some(steps),
+        // run() checks again that the steps are the current steps of the ring.
+        ring: ring_id,
     };
     // stdin gives the password of the input first, only if an input is locked (unlock of a file with
     // restrictions needs no password). Then each step with a password option gets one line, in the
@@ -492,6 +497,7 @@ fn message(code: ErrorCode) -> &'static str {
         ErrorCode::CannotWrite => "the app cannot write into the folder.",
         ErrorCode::MissingProgram => "this installation does not include markitdown.",
         ErrorCode::Restricted => "a file has restrictions. Unlock it first.",
+        ErrorCode::RingChanged => "the ring changed. Run it again.",
         ErrorCode::Cancelled => "the job was cancelled.",
         ErrorCode::Internal => "the app failed.",
     }

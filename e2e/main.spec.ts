@@ -182,6 +182,52 @@ for (const [width, height] of [[1000, 730], [1100, 720], [1400, 900], [800, 600]
 const logged = (page: Page, start: string, part = "") =>
   page.waitForEvent("console", (message) => message.text().startsWith(start) && message.text().includes(part));
 
+/**
+ * The next call of this command of the mock does its work at once (an inspection reads the rings at the start, a save
+ * writes), but its answer waits until the test calls release(). It patches the same module as the app (the mock of Vite).
+ */
+async function holdNext(page: Page, command: "inspect" | "listRings" | "saveRing" = "inspect") {
+  await page.evaluate(async (name) => {
+    const url = "/src/mock.ts";
+    const { mock } = await import(/* @vite-ignore */ url);
+    const call = mock[name];
+    const win = window as unknown as Record<string, () => void>;
+    mock[name] = async (...args: unknown[]) => {
+      const result = await call(...args);
+      if (win[`release_${name}`]) return result;
+      await new Promise<void>((done) => (win[`release_${name}`] = done));
+      setTimeout(() => console.info(`held ${name} returned`)); // After the app used the answer.
+      return result;
+    };
+  }, command);
+  return {
+    async release() {
+      const returned = logged(page, `held ${command} returned`);
+      await page.waitForFunction((name) => `release_${name}` in window, command);
+      await page.evaluate((name) => (window as unknown as Record<string, () => void>)[`release_${name}`]!(), command);
+      await returned;
+    },
+  };
+}
+
+/** The first read of the rings after each write of the rings fails, as a disk that is not available. */
+const failNextRingsRead = (page: Page) =>
+  page.evaluate(() => {
+    const { getItem, setItem } = Storage.prototype;
+    let fail = false;
+    Storage.prototype.setItem = function (key, value) {
+      setItem.call(this, key, value);
+      if (key === "rings") fail = true;
+    };
+    Storage.prototype.getItem = function (key) {
+      if (key === "rings" && fail) {
+        fail = false;
+        throw new Error("The disk is not available");
+      }
+      return getItem.call(this, key);
+    };
+  });
+
 /** The calls of set_busy. The mock writes them to the console. */
 function busyCalls(page: Page) {
   const calls: string[] = [];
@@ -1094,7 +1140,7 @@ test("a late inspection after a ring save does not replace the tools of newer fi
   await expect(page.getByRole("button", { name: "Comprimir PDF" })).toBeDisabled();
 });
 
-test("the mini window runs the ring that Rust checked, also when the ring changes during and after the inspection", async ({ page }) => {
+test("the mini window runs the ring that Rust checked; a ring that changed after the inspection stops, and its next step shows the new version", async ({ page }) => {
   await page.goto("/mini.html");
   const ring = (tool: string) => [{ id: "r1", name: "Ring1", command: "ring1", steps: [{ tool, options: {} }] }];
   await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("image_to_pdf"));
@@ -1103,9 +1149,30 @@ test("the mini window runs the ring that Rust checked, also when the ring change
   await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("compress"));
   await expect(page.getByRole("button", { name: "Ring1" })).toBeVisible();
   await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("rotate"));
+  // The ring changed after the inspection: Rust refuses the old steps, and the next step shows the new version.
+  await page.getByRole("button", { name: "Ring1" }).click();
+  await expect(page.getByText("Este ring cambió o se borró después de que lo abriste.")).toBeVisible();
+  await page.getByRole("button", { name: "Abrirlo de nuevo" }).click();
   const ran = logged(page, "run");
   await page.getByRole("button", { name: "Ring1" }).click();
-  expect((await ran).text()).toContain("run compress");
+  expect((await ran).text()).toContain("run rotate");
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+});
+
+test("the mini window: a ring that changes between two files opens again with only the failed file", async ({ page }) => {
+  await page.goto("/mini.html");
+  const ring = (tool: string) => [{ id: "r1", name: "Ring1", command: "ring1", steps: [{ tool, options: {} }] }];
+  await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("compress"));
+  await choose(page, "a.pdf", "tarde.pdf");
+  const second = logged(page, "run", "tarde.pdf"); // The job of the second file waits before its check.
+  await page.getByRole("button", { name: "Ring1" }).click();
+  await second;
+  await page.evaluate((list) => localStorage.setItem("rings", JSON.stringify(list)), ring("rotate"));
+  await expect(page.getByText("Este ring cambió o se borró después de que lo abriste.")).toBeVisible();
+  await page.getByRole("button", { name: "Abrirlo de nuevo" }).click();
+  await expect(page.getByRole("button", { name: "Ring1" })).toBeVisible();
+  await expect(page.locator(".drop .file")).toContainText("tarde.pdf");
+  await expect(page.locator(".drop .file")).not.toContainText("a.pdf");
 });
 
 test("a second click on save during a late save does not make a copy of a new ring", async ({ page }) => {
@@ -1187,21 +1254,7 @@ test("a new order of the file cards during the refresh after a save keeps the re
 test("a save that works and a refresh that fails: the next save updates the same ring", async ({ page }) => {
   await page.goto("/");
   // The first read of the rings after each save fails.
-  await page.evaluate(() => {
-    const { getItem, setItem } = Storage.prototype;
-    let fail = false;
-    Storage.prototype.setItem = function (key, value) {
-      setItem.call(this, key, value);
-      if (key === "rings") fail = true;
-    };
-    Storage.prototype.getItem = function (key) {
-      if (key === "rings" && fail) {
-        fail = false;
-        throw new Error("The disk is not available");
-      }
-      return getItem.call(this, key);
-    };
-  });
+  await failNextRingsRead(page);
   await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
   await page.getByLabel("Nombre", { exact: true }).fill("tarde");
   await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
@@ -1216,6 +1269,117 @@ test("a save that works and a refresh that fails: the next save updates the same
   expect(stored.filter((ring) => ring.name.startsWith("tarde")).map((ring) => [ring.name, ring.command])).toEqual([["tarde dos", "tarde"]]);
 });
 
+test("two reloads of the rings overlap: the earlier one that ends last does not replace the newer result", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "b.pdf");
+  await expect(page.locator(".drop")).toContainText("b.pdf");
+  const held = await holdNext(page);
+  const newRing = async (name: string) => {
+    await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+    await page.getByLabel("Nombre", { exact: true }).fill(name);
+    await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+    await page.getByRole("button", { name: "Guardar el ring" }).click();
+  };
+  await newRing("Uno"); // Its reload waits.
+  await page.getByRole("button", { name: "Volver" }).click();
+  await newRing("Dos");
+  await expect(page.getByRole("heading", { name: "Ringus" })).toBeVisible();
+  await held.release();
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await expect(rings(page).getByRole("button", { name: "Dos" })).toBeEnabled();
+});
+
+test("a saved ring with a new step and a refresh that fails: the old definition stops with ring_changed, and the next step opens the new one", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "b.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Rotar PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await failNextRingsRead(page);
+  await page.getByRole("button", { name: "Guardar el ring" }).click();
+  await expect(page.locator(".ring-panel > .error")).not.toBeEmpty();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Este ring cambió o se borró después de que lo abriste." })).toBeVisible();
+  await page.getByRole("button", { name: "Abrirlo de nuevo" }).click();
+  await expect(page.getByText("Quitar metadatos → Comprimir PDF → Rotar PDF", { exact: true })).toBeVisible();
+});
+test("a deleted ring with a refresh that fails: the editor closes, and the ring does not run", async ({ page }) => {
+  await page.goto("/");
+  await choose(page, "b.pdf");
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await failNextRingsRead(page);
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Borrar", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Ringus" })).toBeVisible();
+  await expect(page.locator("#notice")).toContainText("Borraste «Compartir sin rastros».");
+  await expect(rings(page).getByRole("button", { name: "Compartir sin rastros" })).toHaveCount(0);
+});
+
+test("an open ring screen during a save: the old steps stop with ring_changed, and the next step opens the new version", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("rings", JSON.stringify([{ id: "t", name: "tarde x", command: "tarde-x", steps: [{ tool: "compress", options: {} }] }])));
+  await page.goto("/");
+  await choose(page, "b.pdf");
+  await rings(page).getByRole("button", { name: "tarde x" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Rotar PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  const saved = logged(page, "save_ring", "tarde x");
+  await page.getByRole("button", { name: "Guardar el ring" }).click(); // A slow save.
+  await page.getByRole("button", { name: "Volver" }).click(); // The ring screen with the old steps.
+  await expect(page.getByText("Comprimir PDF", { exact: true })).toBeVisible();
+  await saved;
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Este ring cambió o se borró después de que lo abriste." })).toBeVisible();
+  await page.getByRole("button", { name: "Abrirlo de nuevo" }).click();
+  await expect(page.getByText("Comprimir PDF → Rotar PDF", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Usar el ring" }).click();
+  await expect(page.getByRole("heading", { name: "Listo" })).toBeVisible();
+});
+
+test("a failed delete of a ring shows its error on the editor of the page, and the editor stays", async ({ page }) => {
+  await page.goto("/");
+  // The next delete waits, then fails (the same module as the app: the mock of Vite).
+  await page.evaluate(async () => {
+    const url = "/src/mock.ts";
+    const { mock } = await import(/* @vite-ignore */ url);
+    const win = window as unknown as Record<string, () => void>;
+    mock.deleteRing = () => new Promise<void>((_, fail) => (win.fail_delete = () => fail("internal")));
+  });
+  await rings(page).getByRole("button", { name: "Compartir sin rastros" }).click();
+  await page.getByRole("button", { name: "Editar el ring" }).click();
+  await page.getByRole("button", { name: "Borrar el ring" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Borrar", exact: true }).click();
+  // During the delete, a step change draws the editor again.
+  await page.getByLabel("Agregar un paso").selectOption({ label: "Rotar PDF" });
+  await page.getByRole("button", { name: "Agregar", exact: true }).click();
+  await page.waitForFunction(() => "fail_delete" in window);
+  await page.evaluate(() => (window as unknown as Record<string, () => void>).fail_delete!());
+  await expect(page.locator(".ring-panel > .error")).toHaveText("Algo falló en la aplicación. Tus archivos originales no cambiaron.");
+  await expect(page.getByRole("heading", { name: "Editar ring", level: 1 })).toBeVisible();
+});
+
+test("two reloads of the list of rings overlap: the earlier list that ends last does not replace the newer one", async ({ page }) => {
+  await page.goto("/");
+  const list = await holdNext(page, "listRings");
+  const newRing = async (name: string) => {
+    await rings(page).getByRole("button", { name: "Nuevo ring" }).click();
+    await page.getByLabel("Nombre", { exact: true }).fill(name);
+    await page.getByLabel("Agregar un paso").selectOption({ label: "Comprimir PDF" });
+    await page.getByRole("button", { name: "Agregar", exact: true }).click();
+    await page.getByRole("button", { name: "Guardar el ring" }).click();
+  };
+  await newRing("Uno"); // Its list waits, without "Dos".
+  await page.getByRole("button", { name: "Volver" }).click();
+  await newRing("Dos");
+  await expect(page.getByRole("heading", { name: "Ringus" })).toBeVisible();
+  await list.release();
+  await rings(page).getByRole("button", { name: /Ver más/ }).click();
+  await expect(rings(page).getByRole("button", { name: "Dos" })).toBeVisible();
+});
 test("file cards: the focus stays on an enabled button after a move to the edge", async ({ page }) => {
   await page.goto("/");
   await choose(page, "a.pdf", "b.pdf", "c.pdf");

@@ -20,6 +20,8 @@ export function start(job: {
   files: string[];
   options: Record<string, string>;
   rest?: Step[];
+  /** The ID of the ring that runs (Job.ring): Rust refuses the job if the ring changed. */
+  ring?: string;
   joins?: boolean;
   outputDir?: string;
   progress: (ratio: number, group: string[]) => void;
@@ -48,7 +50,7 @@ export function start(job: {
           id = crypto.getRandomValues(new Uint32Array(4)).join("-");
           return backend.run(
             // oxlint-disable-next-line unicorn/no-thenable -- The contract names the field "then". It is a list, not a function.
-            { id, tool: job.tool.id, inputs: group, options: job.options, password, outputDir, then: job.rest },
+            { id, tool: job.tool.id, inputs: group, options: job.options, password, outputDir, then: job.rest, ring: job.ring },
             (p) => {
               if (p.notice === "no_copy") noCopy = true;
               job.progress((i + p.done / (p.total || 1)) / groups.length, group);

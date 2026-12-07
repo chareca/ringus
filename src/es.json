@@ -157,6 +157,8 @@
   "next.missing_program": "Elegir otra herramienta",
   "error.restricted": "Un archivo tiene restricciones. Desbloquealo primero.",
   "next.restricted": "Desbloquearlo",
+  "error.ring_changed": "Este ring cambió o se borró después de que lo abriste.",
+  "next.ring_changed": "Abrirlo de nuevo",
   "notice.unlock": "Desbloquear también saca las restricciones (imprimir, copiar, editar).",
   "notice.no_copy": "Un archivo no permite copiar. Ringus lo convierte igual.",
   "needs.to_markdown": "Esta herramienta usa PDF y documentos, sin contraseña.",

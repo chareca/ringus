@@ -20,6 +20,8 @@ pub enum ErrorCode {
     InvalidOption,
     CannotWrite,
     MissingProgram,
+    /// The ring changed (or the user deleted it) after the app showed it.
+    RingChanged,
     /// The file has restrictions, and the tool writes a new encryption: unlock the file first.
     Restricted,
     Cancelled,
@@ -140,6 +142,9 @@ pub struct Job {
     /// The next steps of a chain. Each step uses the files of the previous step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then: Option<Vec<Step>>,
+    /// The ID of the ring that the user runs. Its steps must be the current steps of the ring (run() checks it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -742,6 +747,24 @@ impl Step {
         found
     }
 
+    /// True if the two steps do the same: the same tool, and the same value of each option that a ring keeps
+    /// (not the passwords), after normalize. A missing option has its default value.
+    pub fn same_as(&self, other: &Step) -> bool {
+        let (mut one, mut two) = (self.clone(), other.clone());
+        one.normalize();
+        two.normalize();
+        let Some(tool) = find(&one.tool).filter(|_| one.tool == two.tool) else {
+            return false;
+        };
+        tool.options
+            .iter()
+            .filter(|option| option.kind != "password")
+            .all(|option| {
+                value(&one.tool, &one.options, option.id)
+                    == value(&two.tool, &two.options, option.id)
+            })
+    }
+
     /// The text for the command line, if the step has an option without effect.
     pub fn option_without_effect(&self) -> Option<&'static str> {
         without_effect(&self.tool, &self.options)
@@ -793,6 +816,17 @@ impl Job {
         std::iter::once(self.tool.as_str()).chain(then).collect()
     }
 
+    /// All the steps of the chain: the first tool with its options, then the next steps.
+    pub fn chain(&self) -> Vec<Step> {
+        let first = Step {
+            tool: self.tool.clone(),
+            options: self.options.clone(),
+        };
+        std::iter::once(first)
+            .chain(self.then.iter().flatten().cloned())
+            .collect()
+    }
+
     /// One job for each step. The next steps get their inputs when the previous step is complete.
     pub fn steps(&self) -> Vec<Job> {
         let first = Job {
@@ -811,6 +845,15 @@ impl Job {
 
     /// The frontend is not trusted. The worker examines the items that need the content of the PDF.
     pub fn validate(&self) -> Result<&'static Tool, ErrorCode> {
+        // The ID goes into the log: ASCII letters, digits and "-", at most 64. The command line uses "".
+        let id = self
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        // The ring ID is only compared with saved IDs, which are at most 64 bytes.
+        if !id || self.id.len() > 64 || self.ring.as_ref().is_some_and(|ring| ring.len() > 64) {
+            return Err(ErrorCode::InvalidOption);
+        }
         let tool = check_options(&self.tool, &self.options, false)?;
         for step in self.then.iter().flatten() {
             check_options(&step.tool, &step.options, false)?;

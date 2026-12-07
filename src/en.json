@@ -157,6 +157,8 @@
   "next.missing_program": "Pick another tool",
   "error.restricted": "A file has restrictions. Unlock it first.",
   "next.restricted": "Unlock it",
+  "error.ring_changed": "This ring changed or was deleted after you opened it.",
+  "next.ring_changed": "Open it again",
   "notice.unlock": "Unlock also removes the restrictions (print, copy, edit).",
   "notice.no_copy": "A file does not allow copying. Ringus converts it anyway.",
   "needs.to_markdown": "This tool takes PDFs and documents, without a password.",

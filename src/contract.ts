@@ -68,7 +68,7 @@ export type Ring = {
 };
 
 export type Job = {
-  /** A random ID from the frontend, for cancel(). */
+  /** A random ID from the frontend, for cancel(): ASCII letters, digits and "-", at most 64 bytes. Rust refuses other IDs (invalid_option). */
   id: string;
   tool: string;
   inputs: string[];
@@ -83,6 +83,12 @@ export type Job = {
    * and `inputs` can have more than one file for each tool.
    */
   then?: Step[];
+  /**
+   * The ID of the ring that the user runs. Rust loads the ring and compares its steps (tools and options, not the
+   * passwords) with `tool`, `options` and `then`. If the ring changed or does not exist, the job stops before any
+   * worker starts: error "ring_changed". Without `ring`, the job runs as it is (single tools and chains).
+   */
+  ring?: string;
 };
 
 /**
@@ -109,6 +115,8 @@ export type ErrorCode =
   | "missing_program"
   /** The file has restrictions, and the tool writes a new encryption (merge, protect, restrict). Unlock it first. */
   | "restricted"
+  /** The ring changed after the app showed it. The app shows the new version; run it again. */
+  | "ring_changed"
   | "cancelled"
   | "internal";
 

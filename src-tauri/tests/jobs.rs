@@ -104,6 +104,7 @@ fn job(tool: &str, inputs: &[&String], options: &[(&str, &str)]) -> Job {
         password: None,
         output_dir: None,
         then: None,
+        ring: None,
     }
 }
 
@@ -4170,6 +4171,116 @@ fn split_then_merge_has_a_file_limit() {
     assert!(!fits(MAX_FILES / 2 + 1));
 }
 
+/// A job with a ring ID runs only the current steps of the ring. An old screen cannot run an old version.
+#[test]
+fn a_job_of_a_ring_runs_only_its_current_steps() {
+    let dir = folder("ring current");
+    let input = pdf(&dir, "a.pdf", &["uno"]);
+    let jobs = jobs(&dir);
+    let saved = jobs
+        .save_ring(ring("Safe", &[("compress", &[]), ("clean", &[])]))
+        .unwrap();
+    let of_ring = |ring: &str, first: &[(&str, &str)], then: &[(&str, &[(&str, &str)])]| Job {
+        ring: Some(ring.into()),
+        options: first
+            .iter()
+            .map(|(id, value)| (id.to_string(), value.to_string()))
+            .collect(),
+        ..chain("compress", &[&input], then)
+    };
+    // The current steps run. A missing option and its default value are the same.
+    let current = of_ring(&saved.id, &[("level", "medium")], &[("clean", &[])]);
+    assert!(jobs.run(current, |_| {}).is_ok());
+    // A program that does not exist: a worker that starts gives "internal", not "ring_changed".
+    let mut no_worker = Jobs::new(dir.join("no worker"));
+    no_worker.log_dir = dir.join("logs");
+    no_worker.config_dir = dir.join("config");
+    let old = of_ring(&saved.id, &[], &[]);
+    assert_eq!(no_worker.run(old, |_| {}), Err(ErrorCode::RingChanged));
+    let other = of_ring(&saved.id, &[("level", "high")], &[("clean", &[])]);
+    assert_eq!(no_worker.run(other, |_| {}), Err(ErrorCode::RingChanged));
+    let unknown = of_ring("nope", &[], &[("clean", &[])]);
+    assert_eq!(no_worker.run(unknown, |_| {}), Err(ErrorCode::RingChanged));
+    let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+    let refused: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains(r#""event":"ring_changed""#))
+        .collect();
+    assert_eq!(refused.len(), 3);
+    assert!(refused[0].contains(&saved.id) && refused[2].contains(r#""ring":"unknown""#));
+    assert!(!log.contains("nope") && !log.contains(".pdf"), "{log}");
+
+    let causes: Vec<_> = ["different", "different", "missing"]
+        .iter()
+        .map(|cause| format!(r#""cause":"{cause}""#))
+        .collect();
+    for (line, cause) in refused.iter().zip(&causes) {
+        assert!(line.contains(cause.as_str()), "{line}");
+    }
+
+    // The job ID goes into the log: only ASCII letters, digits and "-", at most 64.
+    for (id, valid) in [
+        ("../x", false),
+        ("a b", false),
+        (&*"1".repeat(65), false),
+        ("12-34-ab", true),
+        ("", true),
+    ] {
+        let job = Job {
+            id: id.into(),
+            ..of_ring(&saved.id, &[], &[("clean", &[])])
+        };
+        let result = jobs.run(job, |_| {});
+        assert_eq!(result.is_ok(), valid, "{id:?}: {result:?}");
+        if !valid {
+            assert_eq!(result, Err(ErrorCode::InvalidOption));
+        }
+    }
+
+    // A rings file that the app cannot read (a newer version, or too large): the job stops (fail closed).
+    let file = dir.join("config/rings.json");
+    let saved_file = fs::read_to_string(&file).unwrap();
+    let empty = dir.join("out");
+    fs::create_dir_all(&empty).unwrap();
+    for text in [
+        r#"{"version": 99, "rings": []}"#.to_owned(),
+        " ".repeat((1 << 20) + 1),
+    ] {
+        fs::write(&file, text).unwrap();
+        let job = Job {
+            output_dir: Some(empty.to_str().unwrap().into()),
+            ..of_ring(&saved.id, &[], &[("clean", &[])])
+        };
+        assert_eq!(jobs.run(job, |_| {}), Err(ErrorCode::RingChanged));
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+        let log = fs::read_to_string(dir.join("logs/jobs.log")).unwrap();
+        let line = log
+            .lines()
+            .rev()
+            .find(|line| line.contains(r#""event":"ring_changed""#))
+            .unwrap();
+        assert!(
+            line.contains(r#""cause":"unreadable""#)
+                && line.contains(r#""error":"unsupported_file""#),
+            "{line}"
+        );
+        // Without a readable file, the ring ID is not known: it is not in the line.
+        assert!(line.contains(r#""ring":"unknown""#), "{line}");
+    }
+    fs::write(&file, saved_file).unwrap();
+
+    // A password option comes at run time: it is not part of the ring.
+    let protect = jobs
+        .save_ring(ring("Closed", &[("compress", &[]), ("protect", &[])]))
+        .unwrap();
+    let job = of_ring(
+        &protect.id,
+        &[],
+        &[("protect", &[("new_password", "1234")])],
+    );
+    assert!(jobs.run(job, |_| {}).is_ok());
+}
+
 #[test]
 fn each_ring_has_a_command() {
     let dir = folder("ring commands");
@@ -4591,6 +4702,23 @@ fn chains_and_rings_on_the_command_line() {
         output.trim().ends_with("a-merged-compressed.pdf"),
         "{output}"
     );
+    // The command line sends the ID of the ring, so run() checks the steps again: the log says "ring":true.
+    let log_file = if cfg!(target_os = "macos") {
+        dir.join("Library/Logs/io.github.chareca.ringus/jobs.log")
+    } else {
+        dir.join("io.github.chareca.ringus/logs/jobs.log")
+    };
+    let last_job = || {
+        let log = fs::read_to_string(&log_file).unwrap();
+        let line = log
+            .lines()
+            .rev()
+            .find(|line| line.contains(r#""event":"job""#));
+        line.unwrap().to_owned()
+    };
+    assert!(last_job().contains(r#""ring":true"#), "{}", last_job());
+    assert_eq!(ringus(&["compress", "a.pdf"], "").0, 0);
+    assert!(last_job().contains(r#""ring":false"#), "{}", last_job());
     assert!(ringus(&["rings", "--json"], "").1.contains("\"command\""));
 
     // The password of a step comes from stdin, never from an argument.

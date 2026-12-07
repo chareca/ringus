@@ -234,10 +234,54 @@ impl Jobs {
             }
             running.insert(id.clone(), sender.clone());
         }
+        // true: a job of a ring (its steps were the current steps of the ring, or the job stopped).
+        let ring = job.ring.is_some();
         let result = self.run_files(job, sender, replies, progress);
-        self.log("job", tool, result.as_ref().err(), start.elapsed());
+        let mut line = log_line("job", tool, result.as_ref().err(), start.elapsed());
+        line["ring"] = json!(ring);
+        self.write_log(line);
         self.running.lock().unwrap().remove(&id);
         result.map_err(|failure| failure.code)
+    }
+
+    /// A job of a ring has the current steps of the ring, also when a screen shows an old version. A deleted
+    /// ring, or a ring that the app cannot read, also stops the job (fail closed).
+    fn check_ring(&self, id: &str, job: &Job) -> Result<(), Failure> {
+        // ponytail: one read of rings.json for each job (a ring without a join on many files reads it many
+        // times, under the mutex of the rings); fine for files of at most 1 MiB.
+        let steps = job.chain();
+        let (rings, unreadable) = match self.list_rings() {
+            Ok(rings) => (rings, None),
+            Err(code) => (Vec::new(), Some(code)),
+        };
+        let ring = rings.iter().find(|ring| ring.id == id);
+        let same = ring.is_some_and(|ring| {
+            ring.steps.len() == steps.len()
+                && ring
+                    .steps
+                    .iter()
+                    .zip(&steps)
+                    .all(|(one, two)| one.same_as(two))
+        });
+        if same {
+            return Ok(());
+        }
+        self.write_log(json!({
+            "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+            "level": "warn",
+            "event": "ring_changed",
+            "result": "denied",
+            // The frontend sends the ID: only a known ID goes to the log.
+            "ring": ring.map_or("unknown", |ring| ring.id.as_str()),
+            "cause": match (unreadable, ring) {
+                (Some(_), _) => "unreadable",
+                (None, None) => "missing",
+                (None, Some(_)) => "different",
+            },
+            "error": unreadable,
+            "job": job.id,
+        }));
+        Err(Failure::new(ErrorCode::RingChanged, "ring changed"))
     }
 
     fn run_files(
@@ -249,6 +293,9 @@ impl Jobs {
     ) -> Result<Vec<PathBuf>, Failure> {
         job.validate()
             .map_err(|code| Failure::new(code, "input check"))?;
+        if let Some(ring) = &job.ring {
+            self.check_ring(ring, &job)?;
+        }
         #[cfg(unix)]
         let originals = job.inputs.clone();
         let target = match &job.output_dir {
@@ -485,17 +532,7 @@ impl Jobs {
         error: Option<&Failure>,
         duration: Duration,
     ) {
-        let line = json!({
-            "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
-            "level": if error.is_some() { "error" } else { "info" },
-            "event": event,
-            "tool": tool,
-            "result": if error.is_some() { "error" } else { "ok" },
-            "reason": error.map(|error| error.code),
-            "cause": error.map(|error| &error.cause),
-            "duration_ms": duration.as_millis() as u64,
-        });
-        self.write_log(line);
+        self.write_log(log_line(event, tool, error, duration));
     }
 
     fn write_log(&self, line: Value) {
@@ -508,6 +545,20 @@ impl Jobs {
             let _ = log.write_all(format!("{line}\n").as_bytes());
         }
     }
+}
+
+/// One JSON line for each job, without names, content and passwords.
+fn log_line(event: &str, tool: Option<&str>, error: Option<&Failure>, duration: Duration) -> Value {
+    json!({
+        "timestamp": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+        "level": if error.is_some() { "error" } else { "info" },
+        "event": event,
+        "tool": tool,
+        "result": if error.is_some() { "error" } else { "ok" },
+        "reason": error.map(|error| error.code),
+        "cause": error.map(|error| &error.cause),
+        "duration_ms": duration.as_millis() as u64,
+    })
 }
 
 impl From<std::io::Error> for Failure {
